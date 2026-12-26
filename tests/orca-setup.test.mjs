@@ -8,7 +8,22 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { DatabaseSync } from 'node:sqlite';
+
+let DatabaseSync;
+{
+  const originalEmitWarning = process.emitWarning;
+  process.emitWarning = function (warning, ...args) {
+    const text = typeof warning === 'string' ? warning : warning?.message || '';
+    const detail = args.map((x) => String(x)).join(' ');
+    if (/SQLite is an experimental feature/i.test(`${text} ${detail}`)) return;
+    return originalEmitWarning.call(this, warning, ...args);
+  };
+  try {
+    ({ DatabaseSync } = await import('node:sqlite'));
+  } finally {
+    process.emitWarning = originalEmitWarning;
+  }
+}
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPT = path.resolve(HERE, '..', 'scripts', 'orca-setup.mjs');
@@ -45,8 +60,19 @@ function setup(t, settings = {}) {
   return env;
 }
 
-function profileDb(env) {
-  return path.join(env.data, 'profiles', 'local-default', 'profile-state.db');
+function profileDb(env, profile = 'local-default') {
+  return path.join(env.data, 'profiles', profile, 'profile-state.db');
+}
+
+function addProfile(env, profile, settings) {
+  fs.mkdirSync(path.join(env.data, 'profiles', profile), { recursive: true });
+  writeSettingsDb(profileDb(env, profile), {
+    defaultTuiAgent: 'antigravity',
+    agentCmdOverrides: {},
+    agentLaunchChoices: {},
+    nativeChatSessionOptions: {},
+    ...settings,
+  });
 }
 
 function writeSettingsDb(dbPath, settings) {
@@ -95,7 +121,6 @@ function childEnv(env) {
     HOME: env.home,
     USERPROFILE: env.home,
     LOCALAPPDATA: env.localappdata,
-    NODE_NO_WARNINGS: '1',
   };
 }
 
@@ -166,13 +191,15 @@ function fakeDoubao(env) {
     env,
     'fake-doubao',
     `if (process.argv.includes('--version')) { console.log('2.41.1'); process.exit(0); }
+if (process.env.ORCA_TEST_CHILD) console.log('ORCA_ENV_LEAK');
 console.log('FAKE_DOUBAO ' + process.argv.slice(2).join(' '));`
   );
 }
 
-function runWrapper(wrapperPath, args) {
+function runWrapper(wrapperPath, args, extraEnv = {}) {
+  const env = { ...process.env, ...extraEnv };
   if (!IS_WIN) {
-    const r = spawnSync(wrapperPath, args, { encoding: 'utf8', timeout: 15000 });
+    const r = spawnSync(wrapperPath, args, { encoding: 'utf8', timeout: 15000, env });
     if (r.error) throw r.error;
     return r;
   }
@@ -183,6 +210,7 @@ function runWrapper(wrapperPath, args) {
     timeout: 15000,
     windowsHide: true,
     windowsVerbatimArguments: true,
+    env,
   });
   if (r.error) throw r.error;
   return r;
@@ -198,10 +226,11 @@ test('--help exits 0 and prints usage', (t) => {
 test('doctor reads profile DB and detects agents through the Orca CLI', (t) => {
   const env = setup(t);
   const orca = fakeOrca(env);
-  const out = parseJsonOut(
-    runScript(env, ['doctor', '--orca-data-dir', env.data, '--orca-cli', orca])
-  );
+  const r = runScript(env, ['doctor', '--orca-data-dir', env.data, '--orca-cli', orca]);
+  assert.doesNotMatch(r.stderr, /ExperimentalWarning/);
+  const out = parseJsonOut(r);
   assert.equal(out.platform, process.platform);
+  assert.equal(out.profile, 'local-default');
   assert.equal(out.db.exists, true);
   assert.equal(out.db.hashOk, true);
   assert.equal(out.db.defaultTuiAgent, 'antigravity');
@@ -211,6 +240,26 @@ test('doctor reads profile DB and detects agents through the Orca CLI', (t) => {
     ['codebuddy', 'opencode', 'opencode2']
   );
   assert.equal(out.versions.orca.version, '1.4.999');
+});
+
+test('doctor --profile reads the requested profile and surfaces CLI errors', (t) => {
+  const env = setup(t);
+  addProfile(env, 'work', { defaultTuiAgent: 'codebuddy', agentLaunchChoices: { codebuddy: { model: 'work-model' } } });
+  const orca = fakeOrca(env);
+  const out = parseJsonOut(
+    runScript(env, ['doctor', '--orca-data-dir', env.data, '--orca-cli', orca, '--profile', 'work'])
+  );
+  assert.equal(out.profile, 'work');
+  assert.equal(out.db.dbPath, profileDb(env, 'work'));
+  assert.equal(out.db.defaultTuiAgent, 'codebuddy');
+  assert.equal(out.db.agentLaunchChoices.codebuddy.model, 'work-model');
+
+  const broken = writeFakeTool(env, 'broken-orca', `console.error('BOOM_ORCA'); process.exit(2);`);
+  const brokenOut = parseJsonOut(
+    runScript(env, ['doctor', '--orca-data-dir', env.data, '--orca-cli', broken])
+  );
+  assert.equal(brokenOut.installedAgents, null);
+  assert.match(brokenOut.installedError, /BOOM_ORCA/);
 });
 
 test('set-defaults writes defaults, keeps hash valid, and rollback restores the backup', (t) => {
@@ -283,7 +332,21 @@ test('configure-codebuddy and configure-opencode merge settings and keep backups
 
   const ocFile = path.join(env.root, 'opencode', 'opencode.jsonc');
   fs.mkdirSync(path.dirname(ocFile), { recursive: true });
-  fs.writeFileSync(ocFile, '{\n  // comment\n  "shell": "pwsh"\n}\n', 'utf8');
+  fs.writeFileSync(
+    ocFile,
+    [
+      '{',
+      '  // line comment',
+      '  "shell": "pwsh",',
+      '  "note": "hello, } and a, ] keep me",',
+      '  "escaped": "quote \\" , } still string",',
+      '  "arr": [1, 2,],',
+      '  "nested": { "a": 1, /* block comment */ },',
+      '}',
+      '',
+    ].join('\n'),
+    'utf8'
+  );
   const oc = parseJsonOut(
     runScript(env, [
       'configure-opencode',
@@ -299,6 +362,10 @@ test('configure-codebuddy and configure-opencode merge settings and keep backups
   assert.ok(oc.backup && fs.existsSync(oc.backup));
   const ocData = JSON.parse(fs.readFileSync(ocFile, 'utf8'));
   assert.equal(ocData.shell, 'pwsh');
+  assert.equal(ocData.note, 'hello, } and a, ] keep me');
+  assert.equal(ocData.escaped, 'quote " , } still string');
+  assert.deepEqual(ocData.arr, [1, 2]);
+  assert.deepEqual(ocData.nested, { a: 1 });
   assert.equal(ocData.model, 'opencode/deepseek-v4.1-flash-free');
   assert.equal(ocData.agents.build.model, 'opencode/deepseek-v4.1-flash-free#high');
   assert.equal(
@@ -350,9 +417,11 @@ test('bridge-doubao generates a working wrapper on this OS and unbridge removes 
   assert.equal(ver.status, 0, ver.stderr);
   assert.equal(ver.stdout.trim(), '2.41.1');
 
-  const proxied = runWrapper(out.wrapperPath, ['hello']);
+  const proxied = runWrapper(out.wrapperPath, ['hello'], { ORCA_TEST_CHILD: 'leak' });
   assert.equal(proxied.status, 0, proxied.stderr);
   assert.match(proxied.stdout, /acp serve.*--model.*test-model.*--effort.*high/);
+  assert.match(proxied.stdout, /hello/);
+  assert.doesNotMatch(proxied.stdout, /ORCA_ENV_LEAK/);
 
   const un = parseJsonOut(
     runScript(env, ['unbridge', '--orca-data-dir', env.data, '--slot', 'opencode2'])
@@ -360,4 +429,319 @@ test('bridge-doubao generates a working wrapper on this OS and unbridge removes 
   assert.equal(un.removedOverride, true);
   const after = readSettingsDb(profileDb(env));
   assert.equal(after.settings.agentCmdOverrides.opencode2, undefined);
+  assert.equal(after.settings.agentLaunchChoices.opencode2, undefined);
+});
+
+test('dry-run previews set-defaults and configure commands without writing', (t) => {
+  const env = setup(t);
+  const before = readSettingsDb(profileDb(env));
+  const backupsDir = path.join(env.root, 'backups');
+
+  const sd = parseJsonOut(
+    runScript(env, [
+      'set-defaults',
+      '--orca-data-dir',
+      env.data,
+      '--agents',
+      'codebuddy=dry-model@high',
+      '--backup-dir',
+      backupsDir,
+      '--dry-run',
+    ])
+  );
+  assert.equal(sd.dryRun, true);
+  assert.equal(fs.existsSync(backupsDir), false);
+  const afterSd = readSettingsDb(profileDb(env));
+  assert.equal(afterSd.revision, before.revision);
+  assert.deepEqual(afterSd.settings.agentLaunchChoices, {});
+
+  const cbFile = path.join(env.root, 'codebuddy', 'settings.json');
+  fs.mkdirSync(path.dirname(cbFile), { recursive: true });
+  const cbRaw = JSON.stringify({ enabledPlugins: ['keep-me'], model: 'old' });
+  fs.writeFileSync(cbFile, cbRaw, 'utf8');
+  const cb = parseJsonOut(
+    runScript(env, [
+      'configure-codebuddy',
+      '--file',
+      cbFile,
+      '--model',
+      'dry-cb-model',
+      '--effort',
+      'high',
+      '--dry-run',
+    ])
+  );
+  assert.equal(cb.dryRun, true);
+  assert.equal(cb.backupNeeded, true);
+  assert.equal(fs.readFileSync(cbFile, 'utf8'), cbRaw);
+  assert.equal(fs.readdirSync(path.dirname(cbFile)).filter((n) => n.includes('.bak-orca-quickstart-')).length, 0);
+
+  const ocFile = path.join(env.root, 'opencode', 'missing', 'opencode.jsonc');
+  const oc = parseJsonOut(
+    runScript(env, ['configure-opencode', '--file', ocFile, '--dry-run'])
+  );
+  assert.equal(oc.dryRun, true);
+  assert.equal(oc.backupNeeded, false);
+  assert.equal(fs.existsSync(ocFile), false);
+});
+
+test('slot names are case-insensitive and reserved slots are always blocked', (t) => {
+  const env = setup(t);
+  const doubao = fakeDoubao(env);
+  const base = [
+    'bridge-doubao',
+    '--orca-data-dir',
+    env.data,
+    '--doubao-cmd',
+    doubao,
+    '--model',
+    'test-model',
+    '--effort',
+    'high',
+    '--dry-run',
+  ];
+
+  const reserved = runScript(env, [...base, '--slot', 'CodeBuddy']);
+  assert.notEqual(reserved.status, 0);
+  assert.match(reserved.stderr, /禁止占用 codebuddy/);
+  const reserved2 = runScript(env, [...base, '--slot', 'ANTIGRAVITY']);
+  assert.notEqual(reserved2.status, 0);
+  assert.match(reserved2.stderr, /禁止占用 antigravity/);
+
+  const normalized = parseJsonOut(runScript(env, [...base, '--slot', 'OpenCode2']));
+  assert.equal(normalized.plan.slot, 'opencode2');
+  assert.equal(path.basename(normalized.plan.wrapperPath), IS_WIN ? 'opencode2.cmd' : 'opencode2.sh');
+
+  const un = runScript(env, ['unbridge', '--orca-data-dir', env.data, '--slot', 'CodeBuddy']);
+  assert.notEqual(un.status, 0);
+  assert.match(un.stderr, /禁止占用 codebuddy/);
+});
+
+test('unbridge restores pre-bridge override and choices from the bridge manifest', (t) => {
+  const oldOverride = path.join('C:', 'old', 'opencode2-wrapper.cmd');
+  const oldLaunch = {
+    model: 'old-model',
+    options: { effort: 'low' },
+    customField: 'keep-me',
+  };
+  const oldNative = {
+    model: 'old-model',
+    valuesByModel: { 'old-model': { effort: 'low' } },
+    customField: 'keep-me',
+  };
+  const env = setup(t, {
+    agentCmdOverrides: { opencode2: oldOverride },
+    agentLaunchChoices: { opencode2: oldLaunch, codebuddy: { model: 'keep-cb' } },
+    nativeChatSessionOptions: { opencode2: oldNative, codebuddy: { model: 'keep-cb-native' } },
+  });
+  const doubao = fakeDoubao(env);
+  const backupsDir = path.join(env.root, 'backups');
+  const bridged = parseJsonOut(
+    runScript(env, [
+      'bridge-doubao',
+      '--orca-data-dir',
+      env.data,
+      '--slot',
+      'opencode2',
+      '--doubao-cmd',
+      doubao,
+      '--model',
+      'test-model',
+      '--effort',
+      'high',
+      '--wrapper-dir',
+      env.bin,
+      '--backup-dir',
+      backupsDir,
+      '--replace',
+    ])
+  );
+  assert.ok(fs.existsSync(bridged.restoreManifest));
+  assert.ok(bridged.backup.startsWith(backupsDir));
+  const during = readSettingsDb(profileDb(env));
+  assert.equal(during.settings.agentLaunchChoices.opencode2.model, 'test-model');
+
+  const un = parseJsonOut(
+    runScript(env, [
+      'unbridge',
+      '--orca-data-dir',
+      env.data,
+      '--slot',
+      'OpenCode2',
+      '--backup-dir',
+      backupsDir,
+    ])
+  );
+  assert.equal(un.removedOverride, true);
+  assert.equal(un.restoredFromManifest, true);
+  assert.equal(un.restoreManifest, bridged.restoreManifest);
+  const restored = readSettingsDb(profileDb(env));
+  assert.equal(restored.hashOk, true);
+  assert.equal(restored.settings.agentCmdOverrides.opencode2, oldOverride);
+  assert.deepEqual(restored.settings.agentLaunchChoices.opencode2, oldLaunch);
+  assert.deepEqual(restored.settings.nativeChatSessionOptions.opencode2, oldNative);
+  assert.deepEqual(restored.settings.agentLaunchChoices.codebuddy, { model: 'keep-cb' });
+  assert.deepEqual(restored.settings.nativeChatSessionOptions.codebuddy, { model: 'keep-cb-native' });
+
+  const second = parseJsonOut(
+    runScript(env, [
+      'unbridge',
+      '--orca-data-dir',
+      env.data,
+      '--slot',
+      'opencode2',
+      '--backup-dir',
+      backupsDir,
+    ])
+  );
+  assert.equal(second.removedOverride, false);
+  assert.equal(second.restoredFromManifest, true);
+});
+
+test('unbridge without a manifest removes only the override and keeps current choices', (t) => {
+  const env = setup(t);
+  const doubao = fakeDoubao(env);
+  const backupsDir = path.join(env.root, 'backups');
+  const bridged = parseJsonOut(
+    runScript(env, [
+      'bridge-doubao',
+      '--orca-data-dir',
+      env.data,
+      '--slot',
+      'opencode2',
+      '--doubao-cmd',
+      doubao,
+      '--model',
+      'test-model',
+      '--effort',
+      'high',
+      '--wrapper-dir',
+      env.bin,
+      '--backup-dir',
+      backupsDir,
+    ])
+  );
+  fs.unlinkSync(bridged.restoreManifest);
+  const un = parseJsonOut(
+    runScript(env, [
+      'unbridge',
+      '--orca-data-dir',
+      env.data,
+      '--slot',
+      'opencode2',
+      '--backup-dir',
+      backupsDir,
+    ])
+  );
+  assert.equal(un.removedOverride, true);
+  assert.equal(un.restoredFromManifest, false);
+  assert.match(un.warning, /未找到桥接清单/);
+  const after = readSettingsDb(profileDb(env));
+  assert.equal(after.settings.agentCmdOverrides.opencode2, undefined);
+  assert.equal(after.settings.agentLaunchChoices.opencode2.model, 'test-model');
+  assert.equal(after.settings.nativeChatSessionOptions.opencode2.model, 'test-model');
+});
+
+test('backup-dir and keep-backups limit backup accumulation', (t) => {
+  const env = setup(t);
+  const backupsDir = path.join(env.root, 'backups');
+  const outs = [];
+  for (const model of ['m1', 'm2', 'm3']) {
+    outs.push(
+      parseJsonOut(
+        runScript(env, [
+          'set-defaults',
+          '--orca-data-dir',
+          env.data,
+          '--agents',
+          `codebuddy=${model}@high`,
+          '--backup-dir',
+          backupsDir,
+          '--keep-backups',
+          '2',
+        ])
+      )
+    );
+  }
+  assert.ok(outs[2].backup.startsWith(backupsDir));
+  assert.ok(fs.existsSync(outs[2].backup));
+  const dbFiles = fs.readdirSync(backupsDir).filter((name) => name.endsWith('.db'));
+  assert.equal(dbFiles.length, 2);
+  assert.ok(dbFiles.includes(path.basename(outs[2].backup)));
+});
+
+test('rollback validates backup hash, cleans -journal, and supports --dry-run', (t) => {
+  const env = setup(t);
+  const backupsDir = path.join(env.root, 'backups');
+  const initial = parseJsonOut(
+    runScript(env, [
+      'set-defaults',
+      '--orca-data-dir',
+      env.data,
+      '--agents',
+      'codebuddy=m1@high',
+      '--backup-dir',
+      backupsDir,
+    ])
+  );
+  const dbPath = profileDb(env);
+  assert.equal(readSettingsDb(dbPath).settings.agentLaunchChoices.codebuddy.model, 'm1');
+  const dbBytesBefore = fs.readFileSync(dbPath);
+  const journal = dbPath + '-journal';
+  fs.writeFileSync(journal, 'stale-journal', 'utf8');
+
+  const corrupt = path.join(env.root, 'corrupt.db');
+  fs.copyFileSync(initial.backup, corrupt);
+  const rawDb = new DatabaseSync(corrupt);
+  rawDb.prepare("UPDATE profile_state_documents SET content_hash='deadbeef' WHERE domain='settings'").run();
+  rawDb.close();
+  const bad = runScript(env, [
+    'rollback',
+    '--backup',
+    corrupt,
+    '--orca-data-dir',
+    env.data,
+    '--backup-dir',
+    backupsDir,
+  ]);
+  assert.notEqual(bad.status, 0);
+  assert.match(bad.stderr, /校验失败/);
+  assert.ok(fs.existsSync(journal), 'rejected rollback must not touch the live DB/journal');
+  assert.ok(fs.readFileSync(dbPath).equals(dbBytesBefore));
+
+  const dry = parseJsonOut(
+    runScript(env, [
+      'rollback',
+      '--backup',
+      initial.backup,
+      '--orca-data-dir',
+      env.data,
+      '--backup-dir',
+      backupsDir,
+      '--dry-run',
+    ])
+  );
+  assert.equal(dry.dryRun, true);
+  assert.equal(dry.plan.backupHashOk, true);
+  assert.ok(fs.existsSync(journal));
+  assert.ok(fs.readFileSync(dbPath).equals(dbBytesBefore));
+
+  const good = parseJsonOut(
+    runScript(env, [
+      'rollback',
+      '--backup',
+      initial.backup,
+      '--orca-data-dir',
+      env.data,
+      '--backup-dir',
+      backupsDir,
+    ])
+  );
+  assert.equal(good.ok, true);
+  assert.equal(good.hashOk, true);
+  assert.ok(good.preRollbackBackup && fs.existsSync(good.preRollbackBackup));
+  assert.equal(fs.existsSync(journal), false);
+  const restored = readSettingsDb(dbPath);
+  assert.equal(restored.hashOk, true);
+  assert.deepEqual(restored.settings.agentLaunchChoices, {});
 });

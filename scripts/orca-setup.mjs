@@ -11,10 +11,29 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { DatabaseSync } from 'node:sqlite';
+
+// node:sqlite still emits ExperimentalWarning on Node 22/24. Suppress only that
+// warning during the dynamic import so stderr stays clean for callers/JSON consumers.
+let DatabaseSync;
+{
+  const originalEmitWarning = process.emitWarning;
+  process.emitWarning = function (warning, ...args) {
+    const text = typeof warning === 'string' ? warning : warning?.message || '';
+    const detail = args.map((x) => String(x)).join(' ');
+    if (/SQLite is an experimental feature/i.test(`${text} ${detail}`)) return;
+    return originalEmitWarning.call(this, warning, ...args);
+  };
+  try {
+    ({ DatabaseSync } = await import('node:sqlite'));
+  } finally {
+    process.emitWarning = originalEmitWarning;
+  }
+}
 
 const IS_WIN = process.platform === 'win32';
 const IS_MAC = process.platform === 'darwin';
+const RESERVED_SLOTS = new Set(['codebuddy', 'antigravity']);
+const DEFAULT_BACKUP_KEEP = 30;
 
 function expandHome(p) {
   if (!p) return p;
@@ -34,7 +53,7 @@ function parseOptions(argv) {
     }
     if (a.startsWith('--')) {
       const key = a.slice(2);
-      if (['help', 'dry-run', 'json'].includes(key)) {
+      if (['help', 'dry-run', 'json', 'replace'].includes(key)) {
         opts[key] = true;
         continue;
       }
@@ -97,6 +116,12 @@ function findOnPath(names) {
   return null;
 }
 
+function findPowerShell() {
+  if (!IS_WIN) return null;
+  const hit = findOnPath(['pwsh.exe', 'pwsh']);
+  return hit || 'powershell.exe';
+}
+
 function getOrcaProcessInfo() {
   if (IS_WIN) {
     const ps = [
@@ -106,7 +131,7 @@ function getOrcaProcessInfo() {
       "if (-not $p) { $p = $ps | Select-Object -First 1 }",
       "if ($p) { [pscustomobject]@{ CommandLine=$p.CommandLine; ExecutablePath=$p.ExecutablePath } | ConvertTo-Json -Compress }",
     ].join('; ');
-    const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
+    const r = spawnSync(findPowerShell(), ['-NoProfile', '-NonInteractive', '-Command', ps], {
       encoding: 'utf8',
       windowsHide: true,
       timeout: 8000,
@@ -183,6 +208,31 @@ function resolveOrcaDataDir(opts) {
 
 function profileDbPath(dataDir, profile = 'local-default') {
   return path.join(dataDir, 'profiles', profile, 'profile-state.db');
+}
+
+function resolveProfile(opts) {
+  const profile = opts.profile || 'local-default';
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(profile) || profile.includes('..')) {
+    throw new Error(`非法 profile 名: ${profile}`);
+  }
+  return profile;
+}
+
+function resolveSlotName(opts, { warnOnOpenCode = false } = {}) {
+  const raw = opts.slot || 'opencode2';
+  const slot = String(raw).toLowerCase();
+  if (!/^[a-z0-9][a-z0-9-]*$/.test(slot)) throw new Error(`非法槽位名: ${raw}（只允许字母、数字和连字符）`);
+  if (RESERVED_SLOTS.has(slot)) {
+    throw new Error(`禁止占用 ${slot} 槽位。默认使用空闲的 opencode2 槽位；如确需换槽请先用 --slot 指定其它空闲槽位。`);
+  }
+  if (warnOnOpenCode && slot === 'opencode') {
+    console.error('警告: opencode 通常是 OpenCode 原生槽位；默认建议用 opencode2，确认它未被 OpenCode 2 使用。');
+  }
+  return slot;
+}
+
+function cloneJson(value) {
+  return value == null ? null : JSON.parse(JSON.stringify(value));
 }
 
 function normalizePath(p) {
@@ -264,8 +314,63 @@ function saveSettings(dbPath, settings) {
   }
 }
 
-function makeBackup(dbPath, label) {
-  const backupDir = path.join(os.homedir(), '.orca-quickstart', 'backups');
+function resolveBackupDir(opts = {}) {
+  const configured = opts['backup-dir'] || process.env.ORCA_QUICKSTART_BACKUP_DIR;
+  return configured
+    ? path.resolve(expandHome(configured))
+    : path.join(os.homedir(), '.orca-quickstart', 'backups');
+}
+
+function parseKeepBackups(opts) {
+  if (opts['keep-backups'] === undefined) return DEFAULT_BACKUP_KEEP;
+  const n = Number(opts['keep-backups']);
+  if (!Number.isInteger(n) || n < 0) {
+    throw new Error('--keep-backups 需要非负整数（0 表示不自动清理）');
+  }
+  return n;
+}
+
+function pruneBackups(backupDir, keep, currentFile = null) {
+  if (keep <= 0) return [];
+  let names;
+  try {
+    names = fs.readdirSync(backupDir);
+  } catch {
+    return [];
+  }
+  const backups = names
+    .filter((name) => /^profile-state-.*\.db$/i.test(name))
+    .map((name) => {
+      const file = path.join(backupDir, name);
+      let mtimeMs = 0;
+      try {
+        mtimeMs = fs.statSync(file).mtimeMs;
+      } catch {
+        /* ignore */
+      }
+      return { file, mtimeMs };
+    })
+    .sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const keepFiles = new Set(backups.slice(0, keep).map((b) => b.file));
+  if (currentFile) keepFiles.add(path.resolve(currentFile));
+  const removed = [];
+  for (const { file } of backups) {
+    if (keepFiles.has(path.resolve(file))) continue;
+    for (const extra of ['', '-wal', '-shm', '-journal', '.bridge.json']) {
+      try {
+        if (fs.existsSync(file + extra)) fs.unlinkSync(file + extra);
+      } catch {
+        /* best effort */
+      }
+    }
+    removed.push(file);
+  }
+  return removed;
+}
+
+function makeBackup(dbPath, label, opts = {}) {
+  const backupDir = resolveBackupDir(opts);
+  const keep = parseKeepBackups(opts);
   fs.mkdirSync(backupDir, { recursive: true });
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const out = path.join(backupDir, `${label}-${stamp}.db`);
@@ -283,7 +388,7 @@ function makeBackup(dbPath, label) {
   // Validate copy is a readable SQLite file with the settings row.
   loadSettings(out, true);
   // Opening a WAL-mode copy read-only can leave empty -shm/-wal sidecars; keep the backup a single clean file.
-  for (const suffix of ['-shm', '-wal']) {
+  for (const suffix of ['-shm', '-wal', '-journal']) {
     try {
       const sidecar = out + suffix;
       if (fs.existsSync(sidecar)) fs.unlinkSync(sidecar);
@@ -291,6 +396,7 @@ function makeBackup(dbPath, label) {
       /* ignore cleanup failure */
     }
   }
+  pruneBackups(backupDir, keep, out);
   return out;
 }
 
@@ -395,8 +501,8 @@ function commandVersion(cmd, args = ['--version']) {
   };
 }
 
-function readSettingsSummary(dataDir) {
-  const dbPath = profileDbPath(dataDir);
+function readSettingsSummary(dataDir, profile = 'local-default') {
+  const dbPath = profileDbPath(dataDir, profile);
   if (!fs.existsSync(dbPath)) {
     return { dbPath, exists: false };
   }
@@ -416,6 +522,7 @@ function readSettingsSummary(dataDir) {
 
 function cmdDoctor(opts) {
   const dataDir = resolveOrcaDataDir(opts);
+  const profile = resolveProfile(opts);
   const proc = getOrcaProcessInfo();
   const orcaCli = findOrcaCli(opts);
   const cliMap = {
@@ -439,14 +546,25 @@ function cmdDoctor(opts) {
 
   let installedAgents = null;
   let installedError = null;
-  if (orcaCli) {
+  if (!orcaCli) {
+    installedError = '未找到 orca CLI；请用 --orca-cli <path> 指定，或确认 Orca 已安装。';
+  } else {
     const r = run(orcaCli, ['agent', 'installed', '--json'], { timeout: 15000 });
     const out = `${r.stdout || ''}`;
     const start = out.indexOf('{');
     if (start >= 0) {
       try {
         const parsed = JSON.parse(out.slice(start));
-        installedAgents = parsed?.result?.agents ?? parsed?.agents ?? null;
+        if (parsed?.ok === false) {
+          const err = parsed.error;
+          if (typeof err === 'string') installedError = err;
+          else if (err && typeof err === 'object') {
+            installedError = [err.code, err.message].filter(Boolean).join(': ') || JSON.stringify(err);
+          } else installedError = JSON.stringify(parsed);
+        } else {
+          installedAgents = parsed?.result?.agents ?? parsed?.agents ?? null;
+          if (installedAgents == null) installedError = 'orca agent installed 输出缺少 agents 字段';
+        }
       } catch (e) {
         installedError = `JSON 解析失败: ${e.message}`;
       }
@@ -461,7 +579,8 @@ function cmdDoctor(opts) {
     orcaRunning: proc.running,
     orcaProcessDataDir: proc.dataDir || null,
     dataDir,
-    db: readSettingsSummary(dataDir),
+    profile,
+    db: readSettingsSummary(dataDir, profile),
     orcaCli,
     installedAgents,
     installedError,
@@ -473,12 +592,31 @@ function cmdDoctor(opts) {
 
 function cmdSetDefaults(opts) {
   const dataDir = resolveOrcaDataDir(opts);
-  const profile = opts.profile || 'local-default';
+  const profile = resolveProfile(opts);
   const dbPath = profileDbPath(dataDir, profile);
   assertCanEditDataDir(dataDir, opts);
   const entries = parseAgentSpecs(opts.agents);
-  const backup = makeBackup(dbPath, 'profile-state-before-defaults');
   const info = loadSettings(dbPath, true);
+  if (opts['dry-run']) {
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          dryRun: true,
+          dataDir,
+          profile,
+          dbPath,
+          backupNeeded: true,
+          backupDir: resolveBackupDir(opts),
+          defaults: entries,
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+  const backup = makeBackup(dbPath, 'profile-state-before-defaults', opts);
   if (!info.hashOk) console.error('警告: 修改前 settings.content_hash 与 payload 不一致，仍按当前 payload 处理。');
   applyDefaults(info.settings, entries);
   const saved = saveSettings(dbPath, info.settings);
@@ -487,6 +625,7 @@ function cmdSetDefaults(opts) {
       {
         ok: true,
         dataDir,
+        profile,
         dbPath,
         backup,
         defaults: entries,
@@ -504,12 +643,14 @@ function makeWrapperContent({ platform, doubaoCommand, model, effort, version })
     return [
       '@echo off',
       'setlocal',
+      // Avoid leaking Orca's per-worker identity/session env into a shared Doubao ACP process.
+      'for /f "delims==" %%A in (\'set ORCA_ 2^>nul\') do set "%%A="',
       'if /I "%~1"=="--version" goto version',
       'if /I "%~1"=="-v" goto version',
       'if /I "%~1"=="--help" goto help',
       'if /I "%~1"=="-h" goto help',
       'set "DOUBAO_CLI_NO_UPDATE_CHECK=1"',
-      `call "${doubaoCommand}" acp serve --model "${model}" --effort "${effort}"`,
+      `call "${doubaoCommand}" acp serve --model "${model}" --effort "${effort}" %*`,
       'set "EC=%ERRORLEVEL%"',
       'endlocal & exit /b %EC%',
       ':version',
@@ -533,6 +674,7 @@ function makeWrapperContent({ platform, doubaoCommand, model, effort, version })
     'if [ "$1" = "--help" ] || [ "$1" = "-h" ]; then',
     '  exec "' + shDoubleQuote(doubaoCommand) + '" --help',
     'fi',
+    "for _orca_var in $(env | awk -F= '/^ORCA_[A-Za-z0-9_]*=/ {print $1}'); do unset \"$_orca_var\"; done",
     'export DOUBAO_CLI_NO_UPDATE_CHECK=1',
     'exec "' +
       shDoubleQuote(doubaoCommand) +
@@ -540,7 +682,7 @@ function makeWrapperContent({ platform, doubaoCommand, model, effort, version })
       shDoubleQuote(model) +
       '" --effort "' +
       shDoubleQuote(effort) +
-      '"',
+      '" "$@"',
     '',
   ].join('\n');
 }
@@ -567,16 +709,9 @@ function resolveDoubaoCommand(opts) {
 
 function cmdBridgeDoubao(opts) {
   const dataDir = resolveOrcaDataDir(opts);
-  const profile = opts.profile || 'local-default';
+  const profile = resolveProfile(opts);
   const dbPath = profileDbPath(dataDir, profile);
-  const slot = opts.slot || 'opencode2';
-  if (slot === 'codebuddy' || slot === 'antigravity') {
-    throw new Error(`禁止占用 ${slot} 槽位。默认使用空闲的 opencode2 槽位；如确需换槽请先用 --slot 指定其它空闲槽位。`);
-  }
-  if (!/^[a-z0-9][a-z0-9-]*$/i.test(slot)) throw new Error(`非法槽位名: ${slot}`);
-  if (slot === 'opencode') {
-    console.error('警告: opencode 通常是 OpenCode 原生槽位；默认建议用 opencode2，确认它未被 OpenCode 2 使用。');
-  }
+  const slot = resolveSlotName(opts, { warnOnOpenCode: true });
   const model = opts.model;
   const effort = opts.effort || 'high';
   if (!model) throw new Error('缺少 --model（请先运行 doubao model list --json 获取当前账号的 DeepSeek V4.1 Flash 模型 ID）');
@@ -603,13 +738,22 @@ function cmdBridgeDoubao(opts) {
   });
 
   const info = loadSettings(dbPath, true);
-  const existing = info.settings.agentCmdOverrides?.[slot];
+  const s = info.settings;
+  const existing = s.agentCmdOverrides?.[slot];
   if (existing && !opts.replace) {
     throw new Error(
       `槽位 ${slot} 已有 agentCmdOverrides: ${existing}。确认要覆盖请追加 --replace；原数据库会先备份。`
     );
   }
 
+  // Snapshot only this slot's pre-bridge values so `unbridge` can restore them
+  // without discarding later changes made to other slots.
+  const previous = {
+    override: existing ?? null,
+    launchChoice: cloneJson(s.agentLaunchChoices?.[slot] ?? null),
+    nativeChatSessionOption: cloneJson(s.nativeChatSessionOptions?.[slot] ?? null),
+  };
+  const backupDir = resolveBackupDir(opts);
   const plan = {
     slot,
     doubaoCommand,
@@ -617,13 +761,18 @@ function cmdBridgeDoubao(opts) {
     model,
     effort,
     wrapperPath,
+    backupDir,
     backupNeeded: true,
     existingOverride: existing || null,
+    previous,
   };
   if (opts['dry-run']) {
-    console.log(JSON.stringify({ ok: true, dryRun: true, plan, wrapperContent, dbPath }, null, 2));
+    console.log(JSON.stringify({ ok: true, dryRun: true, profile, dbPath, plan, wrapperContent }, null, 2));
     return;
   }
+
+  const backup = makeBackup(dbPath, `profile-state-before-${slot}-doubao-bridge`, opts);
+  const manifestPath = `${backup}.bridge.json`;
 
   fs.mkdirSync(wrapperDir, { recursive: true });
   if (fs.existsSync(wrapperPath)) {
@@ -637,13 +786,28 @@ function cmdBridgeDoubao(opts) {
   fs.writeFileSync(wrapperPath, wrapperContent, 'utf8');
   if (!IS_WIN) fs.chmodSync(wrapperPath, 0o755);
 
-  const backup = makeBackup(dbPath, `profile-state-before-${slot}-doubao-bridge`);
   if (!info.hashOk) console.error('警告: 修改前 settings.content_hash 与 payload 不一致，仍按当前 payload 处理。');
-  const s = info.settings;
   s.agentCmdOverrides = s.agentCmdOverrides && typeof s.agentCmdOverrides === 'object' ? { ...s.agentCmdOverrides } : {};
   s.agentCmdOverrides[slot] = quoteForShellIfNeeded(wrapperPath);
   applyDefaults(s, [{ agent: slot, model, effort }]);
   const saved = saveSettings(dbPath, s);
+  fs.writeFileSync(
+    manifestPath,
+    JSON.stringify(
+      {
+        version: 1,
+        slot,
+        wrapperPath,
+        model,
+        effort,
+        createdAt: new Date().toISOString(),
+        previous,
+      },
+      null,
+      2
+    ) + '\n',
+    'utf8'
+  );
 
   console.log(
     JSON.stringify(
@@ -651,12 +815,13 @@ function cmdBridgeDoubao(opts) {
         ok: true,
         ...plan,
         backup,
+        restoreManifest: manifestPath,
         revision: saved.revision,
         next: [
           '重启 Orca（完全退出后重新打开）',
           `运行: orca agent installed --json ，确认出现 ${slot}`,
           '在 Orca 中新建该 agent 的 Chat 测试，或按 SKILL.md 用 orca agent launch 验证',
-          `回滚: 关闭 Orca 后运行 node scripts/orca-setup.mjs rollback --backup "${backup}" --orca-data-dir "${dataDir}"`,
+          `回滚: 关闭 Orca 后运行 node scripts/orca-setup.mjs unbridge --slot ${slot} --orca-data-dir "${dataDir}"（会读取 ${manifestPath} 恢复桥接前配置）`,
         ],
       },
       null,
@@ -665,62 +830,232 @@ function cmdBridgeDoubao(opts) {
   );
 }
 
+function loadBridgeManifest(opts, slot) {
+  const candidates = [];
+  const explicitManifest = opts.manifest ? path.resolve(expandHome(opts.manifest)) : null;
+  if (explicitManifest) {
+    if (!fs.existsSync(explicitManifest)) throw new Error(`找不到桥接清单: ${explicitManifest}`);
+    candidates.push(explicitManifest);
+  }
+  if (opts.backup) {
+    const p = path.resolve(expandHome(opts.backup));
+    candidates.push(p.endsWith('.bridge.json') ? p : `${p}.bridge.json`);
+  }
+  const dir = resolveBackupDir(opts);
+  if (fs.existsSync(dir)) {
+    const fromDir = fs
+      .readdirSync(dir)
+      .filter((name) => name.endsWith('.bridge.json'))
+      .map((name) => path.join(dir, name))
+      .map((file) => {
+        let mtime = 0;
+        try {
+          mtime = fs.statSync(file).mtimeMs;
+        } catch {
+          /* ignore */
+        }
+        return { file, mtime };
+      })
+      .sort((a, b) => b.mtime - a.mtime)
+      .map((x) => x.file);
+    candidates.push(...fromDir);
+  }
+  const seen = new Set();
+  for (const file of candidates) {
+    const resolved = path.resolve(file);
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
+    if (!fs.existsSync(resolved)) continue;
+    try {
+      const manifest = JSON.parse(fs.readFileSync(resolved, 'utf8'));
+      if (
+        String(manifest.slot || '').toLowerCase() === slot &&
+        manifest.previous &&
+        typeof manifest.previous === 'object'
+      ) {
+        return { ...manifest, _path: resolved };
+      }
+    } catch (e) {
+      if (explicitManifest && resolved === explicitManifest) {
+        throw new Error(`桥接清单解析失败: ${resolved}: ${e.message}`);
+      }
+    }
+  }
+  return null;
+}
+
 function cmdUnbridge(opts) {
   const dataDir = resolveOrcaDataDir(opts);
-  const profile = opts.profile || 'local-default';
+  const profile = resolveProfile(opts);
   const dbPath = profileDbPath(dataDir, profile);
-  const slot = opts.slot || 'opencode2';
+  const slot = resolveSlotName(opts);
   assertCanEditDataDir(dataDir, opts);
-  const backup = makeBackup(dbPath, `profile-state-before-unbridge-${slot}`);
   const info = loadSettings(dbPath, true);
   const s = info.settings;
-  if (s.agentCmdOverrides && s.agentCmdOverrides[slot]) delete s.agentCmdOverrides[slot];
-  if (s.agentLaunchChoices && s.agentLaunchChoices[slot]) delete s.agentLaunchChoices[slot];
-  if (s.nativeChatSessionOptions && s.nativeChatSessionOptions[slot]) delete s.nativeChatSessionOptions[slot];
+  const currentOverride = s.agentCmdOverrides?.[slot] ?? null;
+  const manifest = loadBridgeManifest(opts, slot);
+  const previous = manifest?.previous || null;
+  const manifestWrapper = manifest?.wrapperPath ? quoteForShellIfNeeded(manifest.wrapperPath) : null;
+  const removedOverride = Boolean(
+    currentOverride && (!manifestWrapper || currentOverride === manifestWrapper)
+  );
+  const plan = {
+    slot,
+    profile,
+    dbPath,
+    hadOverride: Boolean(currentOverride),
+    removedOverride,
+    backupNeeded: true,
+    backupDir: resolveBackupDir(opts),
+    restoreManifest: manifest?._path || null,
+    restoreFromManifest: Boolean(previous),
+    previous: previous
+      ? {
+          override: previous.override ?? null,
+          launchChoice: previous.launchChoice ?? null,
+          nativeChatSessionOption: previous.nativeChatSessionOption ?? null,
+        }
+      : null,
+  };
+  if (opts['dry-run']) {
+    console.log(JSON.stringify({ ok: true, dryRun: true, plan }, null, 2));
+    return;
+  }
+
+  const backup = makeBackup(dbPath, `profile-state-before-unbridge-${slot}`, opts);
+  if (s.agentCmdOverrides) {
+    if (previous) {
+      if (previous.override == null) delete s.agentCmdOverrides[slot];
+      else s.agentCmdOverrides[slot] = previous.override;
+    } else {
+      delete s.agentCmdOverrides[slot];
+    }
+  }
+  if (previous) {
+    if (s.agentLaunchChoices) {
+      if (previous.launchChoice == null) delete s.agentLaunchChoices[slot];
+      else s.agentLaunchChoices[slot] = cloneJson(previous.launchChoice);
+    }
+    if (s.nativeChatSessionOptions) {
+      if (previous.nativeChatSessionOption == null) delete s.nativeChatSessionOptions[slot];
+      else s.nativeChatSessionOptions[slot] = cloneJson(previous.nativeChatSessionOption);
+    }
+  }
   const saved = saveSettings(dbPath, s);
-  console.log(JSON.stringify({ ok: true, slot, removedOverride: true, backup, revision: saved.revision }, null, 2));
+  const out = {
+    ok: true,
+    profile,
+    slot,
+    dbPath,
+    removedOverride,
+    restoredFromManifest: Boolean(previous),
+    restoreManifest: manifest?._path || null,
+    preservedLaunchChoice: !previous && Boolean(s.agentLaunchChoices?.[slot]),
+    preservedNativeChatSessionOption: !previous && Boolean(s.nativeChatSessionOptions?.[slot]),
+    backup,
+    revision: saved.revision,
+  };
+  if (!previous) {
+    out.warning =
+      '未找到桥接清单；只移除了 agentCmdOverrides，保留当前模型选择。需要整库恢复请使用 rollback --backup <桥接前的备份>';
+  }
+  console.log(JSON.stringify(out, null, 2));
 }
 
 function cmdRollback(opts) {
   const dataDir = resolveOrcaDataDir(opts);
-  const profile = opts.profile || 'local-default';
+  const profile = resolveProfile(opts);
   const dbPath = profileDbPath(dataDir, profile);
   if (!opts.backup) throw new Error('缺少 --backup <备份 db 路径>');
   const backup = path.resolve(expandHome(opts.backup));
   if (!fs.existsSync(backup)) throw new Error(`找不到备份文件: ${backup}`);
+  const backupInfo = loadSettings(backup, true);
+  if (!backupInfo.hashOk) {
+    throw new Error(`备份文件校验失败（content_hash 与 payload 不一致），拒绝回滚: ${backup}`);
+  }
+  if (opts['dry-run']) {
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          dryRun: true,
+          plan: {
+            backup,
+            dataDir,
+            profile,
+            dbPath,
+            backupHashOk: backupInfo.hashOk,
+            preRollbackBackupNeeded: fs.existsSync(dbPath),
+            backupDir: resolveBackupDir(opts),
+          },
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
   assertCanEditDataDir(dataDir, opts);
-  if (fs.existsSync(dbPath)) makeBackup(dbPath, 'profile-state-before-rollback');
-  for (const suffix of ['-wal', '-shm']) {
+  const preRollbackBackup = fs.existsSync(dbPath)
+    ? makeBackup(dbPath, 'profile-state-before-rollback', opts)
+    : null;
+  for (const suffix of ['-wal', '-shm', '-journal']) {
     const sidecar = dbPath + suffix;
     if (fs.existsSync(sidecar)) fs.unlinkSync(sidecar);
   }
   fs.copyFileSync(backup, dbPath);
-  loadSettings(dbPath, true);
-  console.log(JSON.stringify({ ok: true, restoredFrom: backup, dbPath, note: '请重新启动 Orca。' }, null, 2));
-}
-
-function cmdConfigureCodebuddy(opts) {
-  const file = path.resolve(expandHome(opts.file || path.join(os.homedir(), '.codebuddy', 'settings.json')));
-  let data = {};
-  let backup = null;
-  if (fs.existsSync(file)) {
-    const raw = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
-    data = JSON.parse(raw);
-    backup = `${file}.bak-orca-quickstart-${new Date().toISOString().replace(/[:.]/g, '-')}`;
-    fs.copyFileSync(file, backup);
+  for (const suffix of ['-wal', '-shm', '-journal']) {
+    const sidecar = dbPath + suffix;
+    if (fs.existsSync(sidecar)) fs.unlinkSync(sidecar);
   }
-  data.model = opts.model || 'deepseek-v4.1-flash';
-  data.reasoningEffort = opts.effort || 'high';
-  if (opts.context) data.contextWindow = opts.context;
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify(data, null, 2) + '\n', 'utf8');
+  const restored = loadSettings(dbPath, true);
+  if (!restored.hashOk) throw new Error('回滚后校验失败：settings.content_hash 与 payload 不一致。');
   console.log(
     JSON.stringify(
-      { ok: true, file, backup, model: data.model, reasoningEffort: data.reasoningEffort, contextWindow: data.contextWindow ?? null },
+      {
+        ok: true,
+        restoredFrom: backup,
+        preRollbackBackup,
+        dbPath,
+        hashOk: restored.hashOk,
+        note: '请重新启动 Orca。',
+      },
       null,
       2
     )
   );
+}
+
+function cmdConfigureCodebuddy(opts) {
+  const file = path.resolve(expandHome(opts.file || path.join(os.homedir(), '.codebuddy', 'settings.json')));
+  const exists = fs.existsSync(file);
+  let data = {};
+  let backup = null;
+  if (exists) {
+    const raw = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+    data = JSON.parse(raw);
+    backup = `${file}.bak-orca-quickstart-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+  }
+  data.model = opts.model || 'deepseek-v4.1-flash';
+  data.reasoningEffort = opts.effort || 'high';
+  if (opts.context) data.contextWindow = opts.context;
+  const summary = {
+    ok: true,
+    file,
+    backup: null,
+    backupNeeded: exists,
+    model: data.model,
+    reasoningEffort: data.reasoningEffort,
+    contextWindow: data.contextWindow ?? null,
+  };
+  if (opts['dry-run']) {
+    console.log(JSON.stringify({ ...summary, dryRun: true }, null, 2));
+    return;
+  }
+  if (exists) fs.copyFileSync(file, backup);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(data, null, 2) + '\n', 'utf8');
+  console.log(JSON.stringify({ ...summary, backup }, null, 2));
 }
 
 function stripJsonComments(text) {
@@ -755,14 +1090,44 @@ function stripJsonComments(text) {
     }
     out += c;
   }
-  return out.replace(/,\s*([}\]])/g, '$1');
+  return out;
+}
+
+// Remove trailing commas only outside string literals. A naive global regex
+// corrupts values like "hello, }" or regex-like text inside strings.
+function stripTrailingCommas(text) {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (inString) {
+      out += c;
+      if (escaped) escaped = false;
+      else if (c === '\\') escaped = true;
+      else if (c === '"') inString = false;
+      continue;
+    }
+    if (c === '"') {
+      inString = true;
+      out += c;
+      continue;
+    }
+    if (c === ',') {
+      let j = i + 1;
+      while (j < text.length && /\s/.test(text[j])) j++;
+      if (text[j] === '}' || text[j] === ']') continue;
+    }
+    out += c;
+  }
+  return out;
 }
 
 function parseJsonc(text) {
   try {
     return JSON.parse(text);
   } catch {
-    return JSON.parse(stripJsonComments(text));
+    return JSON.parse(stripTrailingCommas(stripJsonComments(text)));
   }
 }
 
@@ -772,13 +1137,13 @@ function cmdConfigureOpencode(opts) {
   );
   const model = opts.model || 'opencode/deepseek-v4.1-flash-free';
   const effort = opts.effort || 'high';
+  const exists = fs.existsSync(file);
   let data = { $schema: 'https://opencode.ai/config.json' };
   let backup = null;
-  if (fs.existsSync(file)) {
+  if (exists) {
     const raw = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
     data = parseJsonc(raw);
     backup = `${file}.bak-orca-quickstart-${new Date().toISOString().replace(/[:.]/g, '-')}`;
-    fs.copyFileSync(file, backup);
   }
   data.model = model;
   const slash = model.indexOf('/');
@@ -806,15 +1171,24 @@ function cmdConfigureOpencode(opts) {
         : {};
     data.providers.opencode.models[baseModel].settings.reasoningEffort = effort;
   }
+  const summary = {
+    ok: true,
+    file,
+    backup: null,
+    backupNeeded: exists,
+    model: data.model,
+    buildModel: data.agents.build.model,
+    effort,
+    note: '注释不会保留（原文件已备份）。',
+  };
+  if (opts['dry-run']) {
+    console.log(JSON.stringify({ ...summary, dryRun: true }, null, 2));
+    return;
+  }
+  if (exists) fs.copyFileSync(file, backup);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, JSON.stringify(data, null, 2) + '\n', 'utf8');
-  console.log(
-    JSON.stringify(
-      { ok: true, file, backup, model: data.model, buildModel: data.agents.build.model, effort, note: '注释不会保留（原文件已备份）。' },
-      null,
-      2
-    )
-  );
+  console.log(JSON.stringify({ ...summary, backup }, null, 2));
 }
 
 function cmdSessionInfo(opts) {
@@ -859,17 +1233,24 @@ function cmdSessionInfo(opts) {
 const HELP = `orca-quickstart helper
 
 用法:
-  node scripts/orca-setup.mjs doctor [--orca-data-dir <dir>] [--orca-cli <path>]
-  node scripts/orca-setup.mjs set-defaults --agents "codebuddy=deepseek-v4.1-flash@high,opencode=opencode/deepseek-v4.1-flash-free@high"
-  node scripts/orca-setup.mjs bridge-doubao --slot opencode2 --doubao-cmd <doubao 路径> --model <doubao模型ID> --effort high [--replace] [--dry-run]
-  node scripts/orca-setup.mjs unbridge --slot opencode2
-  node scripts/orca-setup.mjs rollback --backup <备份db路径>
-  node scripts/orca-setup.mjs configure-codebuddy --model deepseek-v4.1-flash --effort high --context max
-  node scripts/orca-setup.mjs configure-opencode --model opencode/deepseek-v4.1-flash-free --effort high
-  node scripts/orca-setup.mjs session-info --session <Orca sessionId>
+  node scripts/orca-setup.mjs doctor [--orca-data-dir <dir>] [--orca-cli <path>] [--profile <name>]
+  node scripts/orca-setup.mjs set-defaults --agents "codebuddy=deepseek-v4.1-flash@high,opencode=opencode/deepseek-v4.1-flash-free@high" [--dry-run]
+  node scripts/orca-setup.mjs bridge-doubao --slot opencode2 --doubao-cmd <doubao 路径> --model <doubao模型ID> --effort high [--replace] [--dry-run] [--wrapper-dir <dir>]
+  node scripts/orca-setup.mjs unbridge --slot opencode2 [--dry-run] [--manifest <桥接清单>] [--backup <备份db>]
+  node scripts/orca-setup.mjs rollback --backup <备份db路径> [--dry-run]
+  node scripts/orca-setup.mjs configure-codebuddy --model deepseek-v4.1-flash --effort high --context max [--dry-run] [--file <path>]
+  node scripts/orca-setup.mjs configure-opencode --model opencode/deepseek-v4.1-flash-free --effort high [--dry-run] [--file <path>]
+  node scripts/orca-setup.mjs session-info --session <Orca sessionId> [--orca-data-dir <dir>]
 
-所有会改 profile-state.db 的命令都要求：先完全退出 Orca。脚本会先备份到 ~/.orca-quickstart/backups/。
-自定义 Orca 数据目录时额外传 --orca-data-dir <数据目录>（其下应有 profiles/local-default/profile-state.db）。
+数据库相关命令通用选项:
+  --orca-data-dir <dir>   自定义 Orca 数据目录（其下应有 profiles/<profile>/profile-state.db）
+  --profile <name>        Orca profile 名，默认 local-default
+  --backup-dir <dir>      备份目录，默认 ~/.orca-quickstart/backups/，也可用 ORCA_QUICKSTART_BACKUP_DIR 指定
+  --keep-backups <N>      最多保留最近 N 份数据库备份，默认 30；0 表示不自动清理
+
+所有会改 profile-state.db 的命令都要求：先完全退出 Orca。
+unbridge 会优先读取桥接时生成的 .bridge.json 清单，恢复该槽位桥接前的配置；找不到清单时只移除 agentCmdOverrides 并保留当前模型选择。
+rollback 会先校验备份的 content_hash，校验失败会拒绝恢复。
 `;
 
 function main() {
