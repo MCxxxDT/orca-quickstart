@@ -49,7 +49,7 @@ codebuddy
 
 ### 配置默认模型 / 强度 / 上下文
 
-配置文件：`~/.codebuddy/settings.json`（Windows 为 `C:\Users\<你>\.codebuddy\settings.json`）。
+配置文件：`~/.codebuddy/settings.json`（Windows 为 `C:\Users\<你>\.codebuddy\settings.json`）。若通过 `CODEBUDDY_CONFIG_DIR`（例如包装脚本 `codebuddy-intl.cmd`）隔离了国际版配置目录，`configure-codebuddy` 会优先读取该环境变量，也可用 `--file "<实际 settings.json 路径>"` 显式指定。
 
 不要整文件覆盖！Orca 可能会往这个文件写 hooks，用户也可能启用了插件。用助手合并字段：
 

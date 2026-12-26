@@ -68,7 +68,8 @@ node "<SKILL_DIR>/scripts/orca-setup.mjs" doctor --orca-data-dir "<Orca 数据�
 ```
 
 - 如果 `orca` 不在 PATH，用 `--orca-cli "<Orca 安装目录>/resources/bin/orca.cmd"`（macOS 在 `Orca.app/Contents/Resources/bin/orca`）。
-- 读取输出里的：`dataDir`、`db.exists`、`db.hashOk`、`orcaRunning`、`orcaCli`、`installedAgents`、`commands`、`versions`。
+- 读取输出里的：`dataDir`、`db.exists`、`db.hashOk`、`orcaRunning`、`orcaCli`、`installedAgents`、`installedError`、`codebuddyConfigHint`、`commands`、`versions`。
+- 如果 Orca 未运行，`installedAgents` 会是 `null`，具体原因见 `installedError`（例如 `runtime_unavailable`）。
 - 如果 `db.hashOk` 为 `false`，先告诉用户配置库校验异常，不要继续写库。
 - 检查 Node 版本是否 ≥ 22.5；不够就先装 Node LTS。
 
@@ -100,7 +101,7 @@ macOS / Linux 用 `which codebuddy doubao opencode opencode2`。哪个找不到�
 #### CodeBuddy 国际版（原生槽位 `codebuddy`）
 
 1. 让用户在终端运行 `codebuddy`，在 TUI 里选 **Log in via International Site**（国际站，不要国内站），浏览器完成授权。
-2. 写配置（会保留已有 `enabledPlugins`、Orca hooks 等字段，并先备份）：
+2. 写配置（会保留已有 `enabledPlugins`、Orca hooks 等字段，并先备份；若设置了 `CODEBUDDY_CONFIG_DIR` 或用包装脚本隔离了国际版配置目录，请用 `--file` 指定对应的 `settings.json`）：
 
 ```powershell
 node "<SKILL_DIR>/scripts/orca-setup.mjs" configure-codebuddy --model deepseek-v4.1-flash --effort high --context max

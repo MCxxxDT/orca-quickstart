@@ -34,7 +34,7 @@ function parseOptions(argv) {
     }
     if (a.startsWith('--')) {
       const key = a.slice(2);
-      if (['help', 'dry-run', 'json'].includes(key)) {
+      if (['help', 'dry-run', 'json', 'replace'].includes(key)) {
         opts[key] = true;
         continue;
       }
@@ -414,10 +414,46 @@ function readSettingsSummary(dataDir) {
   };
 }
 
+function expandEnvHint(raw) {
+  let s = raw.trim().replace(/^["']|["']$/g, '');
+  s = s.replace(/%USERPROFILE%/gi, os.homedir()).replace(/\$HOME\b|\$\{HOME\}/g, os.homedir());
+  s = s.replace(/%([A-Za-z_][A-Za-z0-9_]*)%/g, (_, k) => process.env[k] || `%${k}%`);
+  return expandHome(s);
+}
+
+function detectCodebuddyConfigHint(dbSummary) {
+  if (process.env.CODEBUDDY_CONFIG_DIR) {
+    return {
+      source: 'env:CODEBUDDY_CONFIG_DIR',
+      configDir: path.resolve(expandEnvHint(process.env.CODEBUDDY_CONFIG_DIR)),
+    };
+  }
+  const override = dbSummary?.agentCmdOverrides?.codebuddy;
+  if (!override || typeof override !== 'string') return null;
+  const cmdPath = override.trim().replace(/^["']|["']$/g, '');
+  if (!fs.existsSync(cmdPath)) return null;
+  try {
+    const stat = fs.statSync(cmdPath);
+    if (!stat.isFile() || stat.size > 65536) return null;
+    const text = fs.readFileSync(cmdPath, 'utf8');
+    const winMatch = text.match(/^\s*set\s+"?CODEBUDDY_CONFIG_DIR=([^"\r\n]+)"?/im);
+    const shMatch = text.match(/^\s*(?:export\s+)?CODEBUDDY_CONFIG_DIR=("[^"]+"|'[^']+'|[^\s;]+)/m);
+    const raw = winMatch?.[1] || shMatch?.[1];
+    if (!raw) return null;
+    return {
+      source: `agentCmdOverrides.codebuddy (${cmdPath})`,
+      configDir: path.resolve(expandEnvHint(raw)),
+    };
+  } catch {
+    return null;
+  }
+}
+
 function cmdDoctor(opts) {
   const dataDir = resolveOrcaDataDir(opts);
   const proc = getOrcaProcessInfo();
   const orcaCli = findOrcaCli(opts);
+  const dbSummary = readSettingsSummary(dataDir);
   const cliMap = {
     node: process.version,
     orca: orcaCli,
@@ -446,7 +482,17 @@ function cmdDoctor(opts) {
     if (start >= 0) {
       try {
         const parsed = JSON.parse(out.slice(start));
-        installedAgents = parsed?.result?.agents ?? parsed?.agents ?? null;
+        const agents = parsed?.result?.agents ?? parsed?.agents;
+        if (parsed?.ok === false && parsed?.error) {
+          const code = parsed.error.code ? `${parsed.error.code}: ` : '';
+          installedError = `${code}${parsed.error.message || '未知错误'}`.slice(0, 300);
+        } else if (Array.isArray(agents)) {
+          installedAgents = agents;
+        } else if (r.status !== 0) {
+          installedError = `${(r.stderr || out || '无输出').trim().slice(0, 300)} (exit ${r.status})`;
+        } else {
+          installedError = '返回 JSON 中缺少 agents 列表';
+        }
       } catch (e) {
         installedError = `JSON 解析失败: ${e.message}`;
       }
@@ -461,7 +507,8 @@ function cmdDoctor(opts) {
     orcaRunning: proc.running,
     orcaProcessDataDir: proc.dataDir || null,
     dataDir,
-    db: readSettingsSummary(dataDir),
+    db: dbSummary,
+    codebuddyConfigHint: detectCodebuddyConfigHint(dbSummary),
     orcaCli,
     installedAgents,
     installedError,
@@ -674,11 +721,12 @@ function cmdUnbridge(opts) {
   const backup = makeBackup(dbPath, `profile-state-before-unbridge-${slot}`);
   const info = loadSettings(dbPath, true);
   const s = info.settings;
-  if (s.agentCmdOverrides && s.agentCmdOverrides[slot]) delete s.agentCmdOverrides[slot];
+  const removedOverride = Boolean(s.agentCmdOverrides && s.agentCmdOverrides[slot]);
+  if (removedOverride) delete s.agentCmdOverrides[slot];
   if (s.agentLaunchChoices && s.agentLaunchChoices[slot]) delete s.agentLaunchChoices[slot];
   if (s.nativeChatSessionOptions && s.nativeChatSessionOptions[slot]) delete s.nativeChatSessionOptions[slot];
   const saved = saveSettings(dbPath, s);
-  console.log(JSON.stringify({ ok: true, slot, removedOverride: true, backup, revision: saved.revision }, null, 2));
+  console.log(JSON.stringify({ ok: true, slot, removedOverride, backup, revision: saved.revision }, null, 2));
 }
 
 function cmdRollback(opts) {
@@ -700,7 +748,24 @@ function cmdRollback(opts) {
 }
 
 function cmdConfigureCodebuddy(opts) {
-  const file = path.resolve(expandHome(opts.file || path.join(os.homedir(), '.codebuddy', 'settings.json')));
+  const defaultDir = process.env.CODEBUDDY_CONFIG_DIR
+    ? expandEnvHint(process.env.CODEBUDDY_CONFIG_DIR)
+    : path.join(os.homedir(), '.codebuddy');
+  const file = path.resolve(expandHome(opts.file || path.join(defaultDir, 'settings.json')));
+  let warning = null;
+  if (!opts.file && !process.env.CODEBUDDY_CONFIG_DIR) {
+    try {
+      const dbSummary = readSettingsSummary(resolveOrcaDataDir(opts));
+      const hint = detectCodebuddyConfigHint(dbSummary);
+      if (hint && normalizePath(hint.configDir) !== normalizePath(defaultDir)) {
+        warning =
+          `检测到 ${hint.source} 设置了 CODEBUDDY_CONFIG_DIR=${hint.configDir}，` +
+          `本次写入的是 ${file}。若需修改该隔离目录的配置，请传入 --file "${path.join(hint.configDir, 'settings.json')}"。`;
+      }
+    } catch {
+      /* ignore hint lookup failure */
+    }
+  }
   let data = {};
   let backup = null;
   if (fs.existsSync(file)) {
@@ -714,13 +779,16 @@ function cmdConfigureCodebuddy(opts) {
   if (opts.context) data.contextWindow = opts.context;
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, JSON.stringify(data, null, 2) + '\n', 'utf8');
-  console.log(
-    JSON.stringify(
-      { ok: true, file, backup, model: data.model, reasoningEffort: data.reasoningEffort, contextWindow: data.contextWindow ?? null },
-      null,
-      2
-    )
-  );
+  const result = {
+    ok: true,
+    file,
+    backup,
+    model: data.model,
+    reasoningEffort: data.reasoningEffort,
+    contextWindow: data.contextWindow ?? null,
+  };
+  if (warning) result.warning = warning;
+  console.log(JSON.stringify(result, null, 2));
 }
 
 function stripJsonComments(text) {
