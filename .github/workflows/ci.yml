@@ -18,6 +18,11 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         node: ['22', '24']
+        # GitHub-hosted macOS runners have limited concurrency; run one Node
+        # version there and cover both versions on Linux and Windows.
+        exclude:
+          - os: macos-latest
+            node: '22'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
