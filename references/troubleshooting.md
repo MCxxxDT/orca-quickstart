@@ -37,6 +37,7 @@ node "<SKILL_DIR>/scripts/orca-setup.mjs" doctor
 ```
 
 - 输出里的 `dataDir` 是脚本当前使用的数据目录；
+- 输出里的 `profile` 是当前读取的 profile（默认 `local-default`）；如果用户用的是其它 profile，给 `doctor` 和写库命令都加上 `--profile "<名称>"`；
 - `orcaProcessDataDir` 是正在运行的 Orca 进程带的数据目录；
 - `db.dbPath` 是实际会读写的 `profile-state.db`；
 - 确认二者一致再写库；不一致时给 `doctor` 和写库命令都加上 `--orca-data-dir "<正确目录>"`。
@@ -100,11 +101,17 @@ node "<SKILL_DIR>/scripts/orca-setup.mjs" doctor
 
 `doctor` 或 `orca agent installed --json` 能看到 `codebuddy`、`opencode`、`opencode2`，并且三个槽位各发一次“只回复 OK”都收到对应回复，才算完成。只看配置文件写入成功不算验证通过。
 
-## 10. 回滚
+## 10. 回滚、备份与 dry-run
 
 先完全退出 Orca，然后任选：
 
 - 只撤豆包桥接：`unbridge --slot opencode2`
 - 整库恢复：`rollback --backup "<备份db路径>"`
 
-备份默认在 `~/.orca-quickstart/backups/`。恢复后重新打开 Orca 检查 `doctor` 和 `agent installed`。
+说明：
+
+- 备份默认在 `~/.orca-quickstart/backups/`，可以用 `--backup-dir "<目录>"` 或环境变量 `ORCA_QUICKSTART_BACKUP_DIR` 改到其它盘（例如 D 盘）；默认只保留最近 30 份，`--keep-backups <N>` 可调整，`0` 表示不自动清理。
+- `unbridge` 会读取桥接时写下的 `<备份>.bridge.json` 清单，恢复该槽位桥接前的 `agentCmdOverrides`、`agentLaunchChoices`、`nativeChatSessionOptions`。如果桥接时用了自定义 `--backup-dir`，`unbridge` 也要传同一个 `--backup-dir`，或用 `--manifest <清单路径>` 指定。没有清单时只移除 `agentCmdOverrides` 并保留当前模型选择，不会删掉你的模型配置。
+- `rollback` 会先校验备份的 `content_hash`，不一致会拒绝恢复；回滚前会先备份当前库，并清理目标库残留的 `-wal` / `-shm` / `-journal` 文件。
+- 任何写库/写配置命令都可以先加 `--dry-run` 看计划，不会真正改文件或数据库。
+- 恢复后重新打开 Orca 检查 `doctor` 和 `agent installed`。

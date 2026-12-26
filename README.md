@@ -66,5 +66,6 @@ CI（`.github/workflows/ci.yml`）会在 Ubuntu / Windows（Node 22、24）和 m
 ## 安全说明
 
 - CodeBuddy、OpenCode 走 Orca 官方原生槽位。
-- 豆包没有官方 Orca 槽位，本 skill 使用 `agentCmdOverrides.opencode2` + 包装脚本兼容；修改前自动备份到 `~/.orca-quickstart/backups/`，可用 `unbridge` 或 `rollback` 恢复。
-- 不主动使用 Antigravity，不切换付费模型，不删除用户配置，不移动 Orca 数据目录。
+- 豆包没有官方 Orca 槽位，本 skill 使用 `agentCmdOverrides.opencode2` + 包装脚本兼容；修改前自动备份到 `~/.orca-quickstart/backups/`（可用 `--backup-dir` 或 `ORCA_QUICKSTART_BACKUP_DIR` 改到其它盘，默认保留最近 30 份），可用 `unbridge` 或 `rollback` 恢复。
+- 所有写库/写配置命令都支持 `--dry-run` 预览；`unbridge` 会按桥接清单恢复该槽位桥接前的配置，`rollback` 会先校验备份的 `content_hash`。
+- 不主动使用 Antigravity，不切换付费模型，不删除用户配置，不移动 Orca 数据目录，不擅自修改默认智能体。

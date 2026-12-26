@@ -26,12 +26,12 @@ description: >-
 - **不改 Orca 数据目录**，不做软链接 / 目录联接，不删用户文件，不改无关软件。
 - **不主动安装或切换到付费模型**：模型不可用、免费额度用完或要求登录付费时，停下来告诉用户，不要擅自换付费模型。
 - **改 Orca 配置前必须**：完全退出 Orca → 备份 `profile-state.db` → 再写库。Orca 运行时直接改库会被覆盖。
-- Windows 优先用 **PowerShell 7（pwsh）**；不要让用户开 PowerShell 5.1。macOS / Linux 用系统自带的 bash/zsh 即可。
+- Windows 优先用 **PowerShell 7（pwsh）**；不要让用户开 PowerShell 5.1。脚本内部探测 Orca 进程时也会优先调用 `pwsh`，找不到才回退到系统自带的 `powershell.exe`。macOS / Linux 用系统自带的 bash/zsh 即可。
 - 回复要像给小白带路：一次一步，先说“现在要做什么、为什么”，不要一上来甩一屏命令。
 
 ## 平台说明
 
-- 本 skill 的脚本按 Windows / macOS / Linux 编写；**Windows 已实测**，macOS / Linux 的代码路径已处理（POSIX 包装脚本 `.sh`、Orca 数据目录默认值、PATH 查找），但尚未在真实 macOS/Linux 机器上做过端到端验收。
+- 本 skill 的脚本按 Windows / macOS / Linux 编写；**Windows 已在真机验证**，脚本层冒烟测试也会在 GitHub Actions 的 Windows / macOS / Linux runner 上自动运行。macOS / Linux 的 Orca 桌面端 GUI 尚未在真机做端到端验收，涉及 GUI 的步骤仍需按界面实际表现确认。
 - 在 macOS / Linux 上，把下文的 `where.exe <命令>` 换成 `which <命令>`，把 Windows 路径（`%APPDATA%`、`Orca.exe`）换成对应平台路径；所有命令都写成单行，可直接复制。
 - 三个上游 CLI（CodeBuddy / 豆包 / OpenCode）的登录和模型列表各自可能随版本、账号和平台变化，所以流程里要求用 `--version`、`model list`、`models` 实测，不能只照抄模型 ID。
 
@@ -68,8 +68,10 @@ node "<SKILL_DIR>/scripts/orca-setup.mjs" doctor --orca-data-dir "<Orca 数据�
 ```
 
 - 如果 `orca` 不在 PATH，用 `--orca-cli "<Orca 安装目录>/resources/bin/orca.cmd"`（macOS 在 `Orca.app/Contents/Resources/bin/orca`）。
-- 读取输出里的：`dataDir`、`db.exists`、`db.hashOk`、`orcaRunning`、`orcaCli`、`installedAgents`、`commands`、`versions`。
+- 如果用户在用非默认 Orca profile（不是 `local-default`），给 `doctor` 和后续写库命令都加上 `--profile "<profile名>"`。
+- 读取输出里的：`dataDir`、`profile`、`db.exists`、`db.hashOk`、`orcaRunning`、`orcaCli`、`installedAgents`、`installedError`、`commands`、`versions`。
 - 如果 `db.hashOk` 为 `false`，先告诉用户配置库校验异常，不要继续写库。
+- 如果 `installedError` 非空（例如 Orca 未运行或找不到 orca CLI），按内容提示用户先修复，不要当作“没有安装任何 CLI”。
 - 检查 Node 版本是否 ≥ 22.5；不够就先装 Node LTS。
 
 ### 2. 安装三个 CLI（官方 npm 包）
@@ -177,6 +179,8 @@ doubao -p "只回复：DOUBAO_OK" --model "<模型ID>" --effort high
 ### 5. 写入默认模型与豆包桥接
 
 > 第 5、6 步的所有写库命令都必须在 **Orca 完全退出**后执行；脚本会检测目标数据目录是否正被 Orca 使用，若在运行会拒绝执行。自定义数据目录的记得加 `--orca-data-dir "<Orca 数据目录>"`。
+>
+> 写库或写 CLI 配置前想先预览，可给 `set-defaults` / `bridge-doubao` / `unbridge` / `rollback` / `configure-codebuddy` / `configure-opencode` 加 `--dry-run`（不写文件、不写库）。备份目录默认 `~/.orca-quickstart/backups/`，可用 `--backup-dir "<目录>"` 或环境变量 `ORCA_QUICKSTART_BACKUP_DIR` 改到其它盘；默认只保留最近 30 份，`--keep-backups <N>` 可调整（`0` 关闭自动清理）。
 
 #### 5.1 设置 CodeBuddy / OpenCode 默认模型
 
@@ -194,9 +198,9 @@ node "<SKILL_DIR>/scripts/orca-setup.mjs" bridge-doubao --orca-data-dir "<Orca �
 ```
 
 - `--doubao-cmd` 可以是 `where.exe doubao`（macOS/Linux 用 `which doubao`）找到的 `doubao.cmd` / `doubao`；找不到就传绝对路径。
-- 脚本会：备份 `profile-state.db` 到 `~/.orca-quickstart/backups/` → 在用户目录生成 `opencode2` 包装脚本（拦截 `--version`，实际启动 `doubao acp serve --model ... --effort high`）→ 写入 `agentCmdOverrides.opencode2` → 同时写入该槽位的默认模型/强度。
+- 脚本会：备份 `profile-state.db` 到 `~/.orca-quickstart/backups/`（或 `--backup-dir` 指定目录）→ 在用户目录生成 `opencode2` 包装脚本（拦截 `--version`，启动前清理 `ORCA_*` 环境变量，实际启动 `doubao acp serve --model ... --effort high`）→ 写入 `agentCmdOverrides.opencode2` → 同时写入该槽位的默认模型/强度，并在备份旁生成 `.bridge.json` 清单记录桥接前该槽位的配置。
 - 这一步是**非官方兼容方案**：Orca 官方没有 `doubao` 槽位；以后升级 Orca 后如果桥接失效，可以用备份回滚或重跑本 skill。
-- 记住输出里的 `backup` 路径，后面回滚要用。
+- 记住输出里的 `backup` / `restoreManifest` 路径，后面回滚要用。
 
 ### 6. 重启 Orca 并验证
 
@@ -236,12 +240,15 @@ node "<SKILL_DIR>/scripts/orca-setup.mjs" session-info --orca-data-dir "<Orca �
 回滚豆包桥接（任选其一，先完全退出 Orca）：
 
 ```powershell
-# 只移除桥接（保留其它配置）
+# 只移除桥接（保留其它配置，并恢复该槽位桥接前的配置）
 node "<SKILL_DIR>/scripts/orca-setup.mjs" unbridge --slot opencode2 --orca-data-dir "<Orca 数据目录>"
 
-# 或整库恢复到某次备份
+# 或整库恢复到某次备份（会先校验备份的 content_hash）
 node "<SKILL_DIR>/scripts/orca-setup.mjs" rollback --backup "<备份db路径>" --orca-data-dir "<Orca 数据目录>"
 ```
+
+- `unbridge` 会优先读取桥接时在备份旁生成的 `.bridge.json` 清单，恢复该槽位桥接前的 `agentCmdOverrides`、`agentLaunchChoices`、`nativeChatSessionOptions`；如果清单不在默认备份目录（例如桥接时用了 `--backup-dir`），运行 `unbridge` 时也要带上同一个 `--backup-dir`，或用 `--manifest <清单路径>` 指定。找不到清单时只移除 `agentCmdOverrides`，保留当前模型选择，不会清空你的模型配置。
+- `unbridge` 不会删除槽位外的其它配置；重复运行是安全的。
 
 ## 暂停并询问用户的情况
 

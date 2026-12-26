@@ -204,8 +204,9 @@ doubao acp serve --model "<模型ID>" --effort high
 
 但 Orca 1.4.x 的内置 agent 列表没有 `doubao`，也没有官方“注册自定义 ACP agent”的入口。所以本 skill 使用**可回滚的兼容方案**：
 
-1. 在 `~/.orca-quickstart` 或 `%LOCALAPPDATA%\orca-quickstart\bin` 生成一个 `opencode2.cmd` / `opencode2.sh` 包装脚本：
+1. 在 `~/.orca-quickstart` 或 `%LOCALAPPDATA%\orca-quickstart\bin`（可用 `--wrapper-dir` 覆盖）生成一个 `opencode2.cmd` / `opencode2.sh` 包装脚本：
    - `--version` / `-v` 返回豆包 CLI 的版本号（必须是纯 semver，如 `2.41.1`），用于通过 Orca 的版本探测；
+   - 启动前清理 `ORCA_*` 环境变量，避免把 Orca 的 worker 身份/会话变量带进共享的豆包进程；
    - 其余参数转到 `doubao acp serve --model "<模型ID>" --effort high`。
 2. 在 Orca `settings.agentCmdOverrides.opencode2` 里指向该包装脚本。
 3. 同时把 `opencode2` 槽位的默认模型/强度写成豆包的模型 ID 与 `high`。
@@ -218,7 +219,7 @@ node "<SKILL_DIR>/scripts/orca-setup.mjs" bridge-doubao --orca-data-dir "<Orca �
 
 前置：**先完全退出 Orca**；并且已经通过 `doctor` 确认 `opencode2` 槽位存在且没有被别的工具占用。
 
-> 注意：这属于非官方兼容方案，Orca 更新后可能变化；所有修改前都会备份到 `~/.orca-quickstart/backups/`，可随时 `unbridge` 或 `rollback`。
+> 注意：这属于非官方兼容方案，Orca 更新后可能变化；所有修改前都会备份到 `~/.orca-quickstart/backups/`（可用 `--backup-dir` 或 `ORCA_QUICKSTART_BACKUP_DIR` 改到其它盘，默认保留最近 30 份），可随时 `unbridge` 或 `rollback`。桥接时会在备份旁生成 `.bridge.json` 清单，`unbridge` 会据此恢复桥接前该槽位的配置。
 
 ---
 
