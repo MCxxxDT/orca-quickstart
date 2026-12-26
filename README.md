@@ -16,8 +16,11 @@ orca-quickstart/
 ├── references/
 │   ├── cli-setup.md            # 三个 CLI 的安装、登录、配置与验证
 │   └── troubleshooting.md      # 槽位不出现、桥接失败、登录、回滚排错
-└── scripts/
-    └── orca-setup.mjs          # Node.js 辅助脚本（需 Node >= 22.5）
+├── scripts/
+│   └── orca-setup.mjs          # Node.js 辅助脚本（需 Node >= 22.5）
+├── tests/
+│   └── orca-setup.test.mjs     # 跨平台冒烟测试（Node 内置 test runner）
+└── .github/workflows/ci.yml    # Ubuntu/Windows (Node 22, 24) + macOS (Node 24)
 ```
 
 ## 安装给 Agent 使用
@@ -39,11 +42,20 @@ orca-quickstart/
 
 | 平台 | 状态 |
 | --- | --- |
-| Windows + PowerShell 7 | 已测试（临时 profile 副本验证脚本、桥接包装与 ACP 初始化） |
-| macOS | 代码路径已处理，**未实机验证** |
-| Linux | 代码路径已处理，**未实机验证** |
+| Windows + PowerShell 7 | 已测试（真机 + GitHub Actions Windows runner；脚本层，Node 22/24） |
+| macOS | GitHub Actions macOS runner 上通过脚本层冒烟测试（Node 24）；Orca 桌面端未在真机端到端验证 |
+| Linux | GitHub Actions Linux runner 上通过脚本层冒烟测试（Node 22/24）；Orca 桌面端未在真机端到端验证 |
 
-三个 CLI 本身是跨平台工具；辅助脚本用 Node.js（≥ 22.5）编写，无第三方依赖。不同平台的 Orca 安装路径、数据目录默认值、PATH 配置方式和模型免费列表可能不同，所以 skill 里保留了逐项检测和“不确定就停下问用户”的分支。欢迎在 macOS / Linux 上跑完后提交 issue 或 PR 补充实测结果。
+三个 CLI 本身是跨平台工具；辅助脚本用 Node.js（≥ 22.5）编写，无第三方依赖。脚本层已通过 GitHub Actions 在 Windows / macOS / Linux 的 runner 上自动测试（macOS runner 并发有限，只跑 Node 24）；Orca 桌面端在不同平台的安装路径、数据目录默认值和 GUI 行为仍可能不同，所以 skill 里保留了逐项检测和“不确定就停下问用户”的分支。欢迎在 macOS / Linux 上跑完 Orca 端到端流程后提交 issue 或 PR 补充实测结果。
+
+## 测试
+
+```powershell
+node --check scripts/orca-setup.mjs
+node --test tests/orca-setup.test.mjs
+```
+
+CI（`.github/workflows/ci.yml`）会在 Ubuntu / Windows（Node 22、24）和 macOS（Node 24）runner 上自动运行上述检查。
 
 ## 要求
 
