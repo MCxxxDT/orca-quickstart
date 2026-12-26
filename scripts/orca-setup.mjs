@@ -520,14 +520,106 @@ function readSettingsSummary(dataDir, profile = 'local-default') {
   };
 }
 
+function expandEnvHint(raw) {
+  let s = String(raw).trim().replace(/^["']|["']$/g, '');
+  s = s.replace(/%USERPROFILE%/gi, os.homedir()).replace(/\$HOME\b|\$\{HOME\}/g, os.homedir());
+  s = s.replace(/%([A-Za-z_][A-Za-z0-9_]*)%/g, (_, k) => process.env[k] || `%${k}%`);
+  s = s.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (_, a, b) => {
+    const name = a || b;
+    return process.env[name] || `$${name}`;
+  });
+  return expandHome(s);
+}
+
+function detectCodebuddyConfigHint(dbSummary) {
+  const expandDir = (raw) => path.resolve(expandEnvHint(raw));
+  if (process.env.CODEBUDDY_CONFIG_DIR) {
+    return {
+      source: 'env:CODEBUDDY_CONFIG_DIR',
+      configDir: expandDir(process.env.CODEBUDDY_CONFIG_DIR),
+    };
+  }
+  const override = dbSummary?.agentCmdOverrides?.codebuddy;
+  if (!override || typeof override !== 'string') return null;
+  const cmdPath = override.trim().replace(/^["']|["']$/g, '');
+  if (!fs.existsSync(cmdPath)) return null;
+  try {
+    const stat = fs.statSync(cmdPath);
+    if (!stat.isFile() || stat.size > 65536) return null;
+    const text = fs.readFileSync(cmdPath, 'utf8');
+    const winMatch = text.match(/^\s*set\s+"?CODEBUDDY_CONFIG_DIR=([^"\r\n]+)"?/im);
+    const psMatch = text.match(/^\s*\$env:CODEBUDDY_CONFIG_DIR\s*=\s*["']([^"']+)["']/im);
+    const shMatch = text.match(
+      /^\s*(?:export\s+)?CODEBUDDY_CONFIG_DIR=("[^"]+"|'[^']+'|[^\s;]+)/m
+    );
+    const raw = winMatch?.[1] || psMatch?.[1] || shMatch?.[1];
+    if (!raw) return null;
+    return {
+      source: `agentCmdOverrides.codebuddy (${cmdPath})`,
+      configDir: expandDir(raw),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function resolveOverridePath(command) {
+  const raw = String(command || '').trim().replace(/^["']|["']$/g, '');
+  if (!raw) return { raw, resolved: null };
+  if (fs.existsSync(raw)) return { raw, resolved: path.resolve(raw) };
+  const expanded = path.resolve(expandHome(expandEnvHint(raw)));
+  if (fs.existsSync(expanded)) return { raw, resolved: expanded };
+  const hit = findOnPath(IS_WIN ? [raw, `${raw}.cmd`, `${raw}.exe`] : [raw]);
+  if (hit) return { raw, resolved: hit };
+  return { raw, resolved: null };
+}
+
+function inspectOverrideTargets(dbSummary) {
+  const overrides = dbSummary?.agentCmdOverrides;
+  if (!overrides || typeof overrides !== 'object') return {};
+  const out = {};
+  for (const [slot, command] of Object.entries(overrides)) {
+    if (!command) continue;
+    const { raw, resolved } = resolveOverridePath(command);
+    if (!resolved) {
+      out[slot] = {
+        command: raw,
+        resolvedPath: null,
+        exists: false,
+        ok: false,
+        version: null,
+        semverOk: false,
+        error: '文件不存在或命令不在 PATH',
+      };
+      continue;
+    }
+    const v = commandVersion(resolved);
+    const semverOk = Boolean(v?.ok && v.version && /^\d+\.\d+\.\d+/.test(v.version));
+    const item = {
+      command: raw,
+      resolvedPath: resolved,
+      exists: true,
+      ok: Boolean(v?.ok),
+      version: v?.version ?? null,
+      semverOk,
+      raw: v?.raw ?? null,
+    };
+    if (!semverOk) item.error = v?.ok ? '版本输出不是合法 semver' : '执行 --version 失败';
+    out[slot] = item;
+  }
+  return out;
+}
+
 function cmdDoctor(opts) {
   const dataDir = resolveOrcaDataDir(opts);
   const profile = resolveProfile(opts);
   const proc = getOrcaProcessInfo();
   const orcaCli = findOrcaCli(opts);
+  const dbSummary = readSettingsSummary(dataDir, profile);
   const cliMap = {
     node: process.version,
     orca: orcaCli,
+    pwsh: findOnPath(IS_WIN ? ['pwsh.exe', 'pwsh'] : ['pwsh']),
     codebuddy: findOnPath(IS_WIN ? ['codebuddy.cmd', 'codebuddy.exe', 'codebuddy'] : ['codebuddy']),
     doubao: findOnPath(IS_WIN ? ['doubao.cmd', 'doubao.exe', 'doubao'] : ['doubao']),
     opencode: findOnPath(IS_WIN ? ['opencode.cmd', 'opencode.exe', 'opencode'] : ['opencode']),
@@ -580,7 +672,9 @@ function cmdDoctor(opts) {
     orcaProcessDataDir: proc.dataDir || null,
     dataDir,
     profile,
-    db: readSettingsSummary(dataDir, profile),
+    db: dbSummary,
+    codebuddyConfigHint: detectCodebuddyConfigHint(dbSummary),
+    overrideTargets: inspectOverrideTargets(dbSummary),
     orcaCli,
     installedAgents,
     installedError,
@@ -643,8 +737,8 @@ function makeWrapperContent({ platform, doubaoCommand, model, effort, version })
     return [
       '@echo off',
       'setlocal',
-      // Avoid leaking Orca's per-worker identity/session env into a shared Doubao ACP process.
-      'for /f "delims==" %%A in (\'set ORCA_ 2^>nul\') do set "%%A="',
+      // Keep Orca-provided ORCA_* env: this wrapper launches a per-session
+      // `acp serve` process, not a shared background service.
       'if /I "%~1"=="--version" goto version',
       'if /I "%~1"=="-v" goto version',
       'if /I "%~1"=="--help" goto help',
@@ -674,7 +768,6 @@ function makeWrapperContent({ platform, doubaoCommand, model, effort, version })
     'if [ "$1" = "--help" ] || [ "$1" = "-h" ]; then',
     '  exec "' + shDoubleQuote(doubaoCommand) + '" --help',
     'fi',
-    "for _orca_var in $(env | awk -F= '/^ORCA_[A-Za-z0-9_]*=/ {print $1}'); do unset \"$_orca_var\"; done",
     'export DOUBAO_CLI_NO_UPDATE_CHECK=1',
     'exec "' +
       shDoubleQuote(doubaoCommand) +
@@ -1027,7 +1120,25 @@ function cmdRollback(opts) {
 }
 
 function cmdConfigureCodebuddy(opts) {
-  const file = path.resolve(expandHome(opts.file || path.join(os.homedir(), '.codebuddy', 'settings.json')));
+  const defaultDir = process.env.CODEBUDDY_CONFIG_DIR
+    ? path.resolve(expandEnvHint(process.env.CODEBUDDY_CONFIG_DIR))
+    : path.join(os.homedir(), '.codebuddy');
+  const file = path.resolve(expandHome(opts.file || path.join(defaultDir, 'settings.json')));
+  let warning = null;
+  if (!opts.file && !process.env.CODEBUDDY_CONFIG_DIR) {
+    try {
+      const hint = detectCodebuddyConfigHint(
+        readSettingsSummary(resolveOrcaDataDir(opts), resolveProfile(opts))
+      );
+      if (hint && normalizePath(hint.configDir) !== normalizePath(defaultDir)) {
+        warning =
+          `检测到 ${hint.source} 设置了 CODEBUDDY_CONFIG_DIR=${hint.configDir}，` +
+          `本次写入的是 ${file}。若需修改该隔离目录的配置，请传入 --file "${path.join(hint.configDir, 'settings.json')}"。`;
+      }
+    } catch {
+      /* ignore hint lookup failure */
+    }
+  }
   const exists = fs.existsSync(file);
   let data = {};
   let backup = null;
@@ -1048,6 +1159,7 @@ function cmdConfigureCodebuddy(opts) {
     reasoningEffort: data.reasoningEffort,
     contextWindow: data.contextWindow ?? null,
   };
+  if (warning) summary.warning = warning;
   if (opts['dry-run']) {
     console.log(JSON.stringify({ ...summary, dryRun: true }, null, 2));
     return;
@@ -1191,6 +1303,233 @@ function cmdConfigureOpencode(opts) {
   console.log(JSON.stringify({ ...summary, backup }, null, 2));
 }
 
+function extractJsonValues(text) {
+  const values = [];
+  const s = String(text || '');
+  let i = 0;
+  while (i < s.length) {
+    const start = s.indexOf('{', i);
+    if (start === -1) break;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let end = -1;
+    for (let j = start; j < s.length; j++) {
+      const c = s[j];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (c === '\\') escaped = true;
+        else if (c === '"') inString = false;
+        continue;
+      }
+      if (c === '"') {
+        inString = true;
+        continue;
+      }
+      if (c === '{') depth++;
+      else if (c === '}') {
+        depth--;
+        if (depth === 0) {
+          end = j;
+          break;
+        }
+      }
+    }
+    if (end === -1) {
+      i = start + 1;
+      continue;
+    }
+    const slice = s.slice(start, end + 1);
+    try {
+      values.push(JSON.parse(slice));
+      i = end + 1;
+    } catch {
+      i = start + 1;
+    }
+  }
+  return values;
+}
+
+function findModelsArray(value, seen = new Set()) {
+  if (!value || typeof value !== 'object' || seen.has(value)) return null;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    if (
+      value.length &&
+      value.every((x) => x && typeof x === 'object' && !Array.isArray(x)) &&
+      value.some((x) => x.id != null || x.model != null || x.modelId != null || x.model_id != null || x.name != null)
+    ) {
+      return value;
+    }
+    for (const item of value) {
+      const hit = findModelsArray(item, seen);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  if (Array.isArray(value.models)) return value.models;
+  for (const key of ['result', 'data', 'payload', 'value', 'content', 'body']) {
+    const v = value[key];
+    if (typeof v === 'string' && /[[{]/.test(v)) {
+      try {
+        const hit = findModelsArray(JSON.parse(v), seen);
+        if (hit) return hit;
+      } catch {
+        /* result may be a plain string */
+      }
+    }
+    if (v && typeof v === 'object') {
+      const hit = findModelsArray(v, seen);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+function parseDoubaoModelsOutput(text) {
+  const candidates = [];
+  try {
+    candidates.push(JSON.parse(String(text || '').trim()));
+  } catch {
+    /* mixed logs are expected */
+  }
+  candidates.push(...extractJsonValues(text));
+  let modelsArr = null;
+  for (const candidate of candidates) {
+    if (!candidate || typeof candidate !== 'object') continue;
+    const preferred =
+      candidate.type === 'result' || candidate.event === 'result'
+        ? [candidate.result, candidate.data, candidate]
+        : [candidate];
+    for (const scope of preferred) {
+      if (typeof scope === 'string' && /[[{]/.test(scope)) {
+        try {
+          modelsArr = findModelsArray(JSON.parse(scope));
+          if (modelsArr) break;
+        } catch {
+          /* ignore non-JSON result */
+        }
+      } else if (scope && typeof scope === 'object') {
+        modelsArr = findModelsArray(scope);
+        if (modelsArr) break;
+      }
+    }
+    if (!modelsArr) modelsArr = findModelsArray(candidate);
+    if (modelsArr) break;
+  }
+  if (!modelsArr) return null;
+  return modelsArr.map((m) => {
+    if (typeof m === 'string') return { id: m, name: m, efforts: [] };
+    const id = m.id ?? m.model ?? m.modelId ?? m.model_id ?? m.value ?? null;
+    const name = m.name ?? m.displayName ?? m.label ?? id;
+    let efforts =
+      m.efforts ??
+      m.reasoningEfforts ??
+      m.supportedEfforts ??
+      m.effortLevels ??
+      m.effort_levels ??
+      m.supported_efforts;
+    if (!Array.isArray(efforts)) {
+      if (Array.isArray(m.effort)) efforts = m.effort;
+      else if (m.capabilities && typeof m.capabilities === 'object') {
+        efforts = m.capabilities.efforts ?? m.capabilities.reasoningEfforts ?? null;
+      } else efforts = [];
+    }
+    if (!Array.isArray(efforts)) efforts = efforts == null ? [] : [efforts];
+    const normalizedEfforts = efforts.map((e) =>
+      typeof e === 'string' ? e : e?.id ?? e?.name ?? e?.value ?? String(e)
+    );
+    return { id, name, efforts: normalizedEfforts };
+  });
+}
+
+function cmdListModels(opts) {
+  const doubao = resolveDoubaoCommand(opts);
+  const timeout = opts.timeout === undefined ? 30000 : Number(opts.timeout);
+  if (!Number.isFinite(timeout) || timeout <= 0) throw new Error('--timeout 需要正数（毫秒）');
+  const r = run(doubao, ['model', 'list', '--json'], { timeout });
+  const stdout = r.stdout || '';
+  const models = parseDoubaoModelsOutput(stdout) || parseDoubaoModelsOutput(`${stdout}\n${r.stderr || ''}`);
+  if (!models) {
+    const excerpt = `${stdout}\n${r.stderr || ''}`.trim().slice(0, 300);
+    throw new Error(`无法从 doubao model list --json 提取模型列表（exit ${r.status}）: ${excerpt}`);
+  }
+  console.log(
+    JSON.stringify(
+      {
+        ok: true,
+        command: doubao,
+        exitStatus: r.status,
+        count: models.length,
+        models,
+      },
+      null,
+      2
+    )
+  );
+}
+
+function parseBackupTimestamp(name) {
+  const m = name.match(/(\d{4}-\d{2}-\d{2}T\d{2})-(\d{2})-(\d{2})-(\d{3})Z/);
+  if (!m) return null;
+  return `${m[1]}:${m[2]}:${m[3]}.${m[4]}Z`;
+}
+
+function cmdBackups(opts) {
+  const backupDir = resolveBackupDir(opts);
+  const exists = fs.existsSync(backupDir);
+  const names = exists
+    ? fs.readdirSync(backupDir).filter((name) => /^profile-state-.*\.db$/i.test(name))
+    : [];
+  const backups = names
+    .map((name) => {
+      const file = path.join(backupDir, name);
+      let st;
+      try {
+        st = fs.statSync(file);
+      } catch {
+        return null;
+      }
+      const manifestPath = `${file}.bridge.json`;
+      let bridge = null;
+      if (fs.existsSync(manifestPath)) {
+        try {
+          const m = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+          bridge = {
+            manifestPath,
+            slot: m.slot ?? null,
+            model: m.model ?? null,
+            effort: m.effort ?? null,
+          };
+        } catch {
+          bridge = { manifestPath, parseError: true };
+        }
+      }
+      const modifiedAt = new Date(st.mtimeMs).toISOString();
+      return {
+        path: file,
+        name,
+        sizeBytes: st.size,
+        createdAt: parseBackupTimestamp(name) || modifiedAt,
+        modifiedAt,
+        bridge,
+      };
+    })
+    .filter(Boolean)
+    .sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt));
+  const out = {
+    ok: true,
+    backupDir,
+    exists,
+    count: backups.length,
+    backups,
+    hint: backups[0]
+      ? `回滚最新备份: node scripts/orca-setup.mjs rollback --backup "${backups[0].path}"`
+      : '暂无数据库备份。运行 set-defaults / bridge-doubao 等写库命令会自动备份。',
+  };
+  console.log(JSON.stringify(out, null, 2));
+}
+
 function cmdSessionInfo(opts) {
   const dataDir = resolveOrcaDataDir(opts);
   const dbPath = path.join(dataDir, 'agent-session-domain.db');
@@ -1240,6 +1579,8 @@ const HELP = `orca-quickstart helper
   node scripts/orca-setup.mjs rollback --backup <备份db路径> [--dry-run]
   node scripts/orca-setup.mjs configure-codebuddy --model deepseek-v4.1-flash --effort high --context max [--dry-run] [--file <path>]
   node scripts/orca-setup.mjs configure-opencode --model opencode/deepseek-v4.1-flash-free --effort high [--dry-run] [--file <path>]
+  node scripts/orca-setup.mjs list-models [--doubao-cmd <doubao 路径>] [--timeout <毫秒>]
+  node scripts/orca-setup.mjs backups [--backup-dir <dir>]
   node scripts/orca-setup.mjs session-info --session <Orca sessionId> [--orca-data-dir <dir>]
 
 数据库相关命令通用选项:
@@ -1286,6 +1627,12 @@ function main() {
       break;
     case 'configure-opencode':
       cmdConfigureOpencode(opts);
+      break;
+    case 'list-models':
+      cmdListModels(opts);
+      break;
+    case 'backups':
+      cmdBackups(opts);
       break;
     case 'session-info':
       cmdSessionInfo(opts);

@@ -49,7 +49,7 @@ codebuddy
 
 ### 配置默认模型 / 强度 / 上下文
 
-配置文件：`~/.codebuddy/settings.json`（Windows 为 `C:\Users\<你>\.codebuddy\settings.json`）。
+配置文件：`~/.codebuddy/settings.json`（Windows 为 `C:\Users\<你>\.codebuddy\settings.json`）。若通过 `CODEBUDDY_CONFIG_DIR`（例如包装脚本 `codebuddy-intl.cmd`）隔离了国际版配置目录，`configure-codebuddy` 会优先读取该环境变量，也可用 `--file "<实际 settings.json 路径>"` 显式指定；未设置环境变量但发现 `agentCmdOverrides.codebuddy` 包装脚本指向了其它目录时，输出里会给出 `warning` 提示。
 
 不要整文件覆盖！Orca 可能会往这个文件写 hooks，用户也可能启用了插件。用助手合并字段：
 
@@ -181,10 +181,13 @@ doubao auth status --verify
 模型 ID 可能是账号相关的，**不要从别人的机器照抄**：
 
 ```powershell
-doubao model list --json
+node "<SKILL_DIR>/scripts/orca-setup.mjs" list-models --doubao-cmd "<doubao 可执行文件路径>"
+# 或直接运行 doubao model list --json
 ```
 
-在输出里找名称/标签包含 **DeepSeek V4.1 Flash** 的模型，记录它的模型 ID（例如 `person-deepseek-v4-1-flash-xxxxxx` 形式）。如果输出里不确定是哪一个，或有多个候选，先问用户。
+豆包 CLI 2.41.1 的 `doubao model list --json` 可能在 stdout 混杂 `[cli-chat] {"level":"info",...}` 日志行；`list-models` 会忽略日志并提取 `id` / `name` / `efforts`。若手动解析原始输出，只取 `{"type":"result",...}` 那条 JSON 对象，不要对整个 stdout 直接 `JSON.parse`。
+
+在返回的模型列表里找名称/标签包含 **DeepSeek V4.1 Flash** 的模型，记录它的模型 ID（例如 `person-deepseek-v4-1-flash-xxxxxx` 形式）。如果输出里不确定是哪一个，或有多个候选，先问用户。
 
 验证：
 
@@ -206,8 +209,8 @@ doubao acp serve --model "<模型ID>" --effort high
 
 1. 在 `~/.orca-quickstart` 或 `%LOCALAPPDATA%\orca-quickstart\bin`（可用 `--wrapper-dir` 覆盖）生成一个 `opencode2.cmd` / `opencode2.sh` 包装脚本：
    - `--version` / `-v` 返回豆包 CLI 的版本号（必须是纯 semver，如 `2.41.1`），用于通过 Orca 的版本探测；
-   - 启动前清理 `ORCA_*` 环境变量，避免把 Orca 的 worker 身份/会话变量带进共享的豆包进程；
-   - 其余参数转到 `doubao acp serve --model "<模型ID>" --effort high`。
+   - 保留 Orca 注入的 `ORCA_*` 环境变量（这里直接启动每个会话独立的 `acp serve`，不是共享常驻服务；如果将来改用共享 `--service-start` 服务，再单独评估隔离问题）；
+   - 其余参数（`"$@"` / `%*`）直接转发给 `doubao acp serve --model "<模型ID>" --effort high`。
 2. 在 Orca `settings.agentCmdOverrides.opencode2` 里指向该包装脚本。
 3. 同时把 `opencode2` 槽位的默认模型/强度写成豆包的模型 ID 与 `high`。
 

@@ -7,6 +7,7 @@
 - **豆包 CLI** → 借用空闲的 `opencode2` 槽位（非官方但可回滚的桥接）
 - 统一默认：**DeepSeek V4.1 Flash + high**（具体模型 ID 以各自 CLI 当前列表为准）
 - 不启动 Antigravity、不改 Orca 数据目录、不建软链接；所有写库操作先备份
+- 辅助脚本支持 `doctor`（含 `overrideTargets` / `pwsh` / 隔离配置提示）、`list-models`（容错豆包混合日志）、`backups`、`--dry-run` 和自定义 `--backup-dir`
 
 ## 目录
 
