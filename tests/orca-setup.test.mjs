@@ -116,12 +116,22 @@ function readSettingsDb(dbPath) {
 }
 
 function childEnv(env) {
-  return {
+  const out = {
     ...process.env,
     HOME: env.home,
     USERPROFILE: env.home,
     LOCALAPPDATA: env.localappdata,
   };
+  for (const key of [
+    'CODEBUDDY_CONFIG_DIR',
+    'ORCA_QUICKSTART_BACKUP_DIR',
+    'ORCA_CLI',
+    'ORCA_USER_DATA_DIR',
+    'DOUBAO_CLI',
+  ]) {
+    delete out[key];
+  }
+  return out;
 }
 
 function runScript(env, args, extra = {}) {
@@ -194,6 +204,25 @@ function fakeDoubao(env) {
 if (process.env.ORCA_TEST_CHILD) console.log('ORCA_ENV_LEAK');
 console.log('FAKE_DOUBAO ' + process.argv.slice(2).join(' '));`
   );
+}
+
+function writeCodebuddyWrapper(env) {
+  const file = path.join(env.root, IS_WIN ? 'codebuddy-intl.cmd' : 'codebuddy-intl');
+  if (IS_WIN) {
+    fs.writeFileSync(
+      file,
+      '@echo off\r\nset "CODEBUDDY_CONFIG_DIR=%USERPROFILE%\\.codebuddy-intl"\r\necho 1.0.0\r\n',
+      'ascii'
+    );
+  } else {
+    fs.writeFileSync(
+      file,
+      '#!/bin/sh\nCODEBUDDY_CONFIG_DIR="$HOME/.codebuddy-intl"\necho 1.0.0\n',
+      'utf8'
+    );
+    fs.chmodSync(file, 0o755);
+  }
+  return file;
 }
 
 function runWrapper(wrapperPath, args, extraEnv = {}) {
@@ -421,7 +450,8 @@ test('bridge-doubao generates a working wrapper on this OS and unbridge removes 
   assert.equal(proxied.status, 0, proxied.stderr);
   assert.match(proxied.stdout, /acp serve.*--model.*test-model.*--effort.*high/);
   assert.match(proxied.stdout, /hello/);
-  assert.doesNotMatch(proxied.stdout, /ORCA_ENV_LEAK/);
+  // acp serve is a per-session process, so Orca-provided env must be preserved.
+  assert.match(proxied.stdout, /ORCA_ENV_LEAK/);
 
   const un = parseJsonOut(
     runScript(env, ['unbridge', '--orca-data-dir', env.data, '--slot', 'opencode2'])
@@ -744,4 +774,154 @@ test('rollback validates backup hash, cleans -journal, and supports --dry-run', 
   const restored = readSettingsDb(dbPath);
   assert.equal(restored.hashOk, true);
   assert.deepEqual(restored.settings.agentLaunchChoices, {});
+});
+
+test('doctor exposes codebuddyConfigHint, overrideTargets, and pwsh', (t) => {
+  const env = setup(t);
+  const cbWrapper = writeCodebuddyWrapper(env);
+  const oc2Wrapper = writeFakeTool(env, 'fake-opencode2', `console.log('2.41.1');`);
+  const missing = path.join(env.root, 'no-such-tool.cmd');
+  writeSettingsDb(profileDb(env), {
+    defaultTuiAgent: 'antigravity',
+    agentCmdOverrides: { codebuddy: cbWrapper, opencode2: oc2Wrapper, ghost: missing },
+    agentLaunchChoices: {},
+    nativeChatSessionOptions: {},
+  });
+  const out = parseJsonOut(
+    runScript(env, ['doctor', '--orca-data-dir', env.data, '--orca-cli', fakeOrca(env)])
+  );
+  assert.equal(out.codebuddyConfigHint.configDir, path.join(env.home, '.codebuddy-intl'));
+  assert.match(out.codebuddyConfigHint.source, /agentCmdOverrides\.codebuddy/);
+  assert.equal(out.overrideTargets.codebuddy.exists, true);
+  assert.equal(out.overrideTargets.codebuddy.semverOk, true);
+  assert.equal(out.overrideTargets.opencode2.exists, true);
+  assert.equal(out.overrideTargets.opencode2.ok, true);
+  assert.equal(out.overrideTargets.opencode2.version, '2.41.1');
+  assert.equal(out.overrideTargets.opencode2.semverOk, true);
+  assert.equal(out.overrideTargets.ghost.exists, false);
+  assert.equal(out.overrideTargets.ghost.ok, false);
+  assert.ok(Object.hasOwn(out.commands, 'pwsh'));
+  assert.ok(Object.hasOwn(out.versions, 'pwsh'));
+});
+
+test('configure-codebuddy honors CODEBUDDY_CONFIG_DIR and warns about isolated wrappers', (t) => {
+  const env = setup(t);
+  const cbWrapper = writeCodebuddyWrapper(env);
+  writeSettingsDb(profileDb(env), {
+    defaultTuiAgent: 'antigravity',
+    agentCmdOverrides: { codebuddy: cbWrapper },
+    agentLaunchChoices: {},
+    nativeChatSessionOptions: {},
+  });
+  const defaultTarget = path.join(env.home, '.codebuddy', 'settings.json');
+  const dry = parseJsonOut(
+    runScript(env, ['configure-codebuddy', '--orca-data-dir', env.data, '--dry-run'])
+  );
+  assert.equal(dry.dryRun, true);
+  assert.equal(dry.file, defaultTarget);
+  assert.match(dry.warning, /CODEBUDDY_CONFIG_DIR/);
+  assert.equal(fs.existsSync(defaultTarget), false);
+
+  const isolatedDir = path.join(env.home, '.codebuddy-intl');
+  const wrote = parseJsonOut(
+    runScript(
+      env,
+      ['configure-codebuddy', '--orca-data-dir', env.data, '--model', 'isolated-model', '--effort', 'high'],
+      { env: { ...childEnv(env), CODEBUDDY_CONFIG_DIR: isolatedDir } }
+    )
+  );
+  assert.equal(wrote.file, path.join(isolatedDir, 'settings.json'));
+  assert.equal(wrote.warning, undefined);
+  assert.equal(JSON.parse(fs.readFileSync(wrote.file, 'utf8')).model, 'isolated-model');
+  assert.equal(fs.existsSync(defaultTarget), false);
+});
+
+test('list-models extracts models from mixed log output and nested result strings', (t) => {
+  const env = setup(t);
+  const mixed = writeFakeTool(
+    env,
+    'fake-doubao-models',
+    `
+console.log('[cli-chat] {"level":"info","message":"loading models"}');
+console.log(JSON.stringify({ type: 'result', result: { models: [
+  { id: 'person-deepseek-v4-1-flash-abc', name: 'DeepSeek V4.1 Flash', efforts: ['high', 'max'] },
+  { model: 'plain-model', displayName: 'Plain', reasoningEfforts: ['low', 'high'] }
+] } }));
+`
+  );
+  const out = parseJsonOut(runScript(env, ['list-models', '--doubao-cmd', mixed]));
+  assert.equal(out.count, 2);
+  assert.deepEqual(out.models[0], {
+    id: 'person-deepseek-v4-1-flash-abc',
+    name: 'DeepSeek V4.1 Flash',
+    efforts: ['high', 'max'],
+  });
+  assert.deepEqual(out.models[1], {
+    id: 'plain-model',
+    name: 'Plain',
+    efforts: ['low', 'high'],
+  });
+
+  const nestedString = writeFakeTool(
+    env,
+    'fake-doubao-models2',
+    `
+const inner = JSON.stringify({ models: [{ id: 'nested-id', name: 'Nested', supported_efforts: ['high'] }] });
+console.log(JSON.stringify({ type: 'result', result: inner }));
+`
+  );
+  const out2 = parseJsonOut(runScript(env, ['list-models', '--doubao-cmd', nestedString]));
+  assert.equal(out2.count, 1);
+  assert.deepEqual(out2.models[0], { id: 'nested-id', name: 'Nested', efforts: ['high'] });
+
+  const bad = writeFakeTool(env, 'fake-doubao-bad', `console.log('not json at all');`);
+  const badRun = runScript(env, ['list-models', '--doubao-cmd', bad]);
+  assert.notEqual(badRun.status, 0);
+  assert.match(badRun.stderr, /无法从 doubao model list/);
+});
+
+test('backups lists timestamped backups and bridge metadata', (t) => {
+  const env = setup(t);
+  const backupsDir = path.join(env.root, 'backups');
+  const empty = parseJsonOut(runScript(env, ['backups', '--backup-dir', backupsDir]));
+  assert.equal(empty.count, 0);
+  assert.equal(empty.exists, false);
+
+  runScript(env, [
+    'set-defaults',
+    '--orca-data-dir',
+    env.data,
+    '--agents',
+    'codebuddy=m@high',
+    '--backup-dir',
+    backupsDir,
+  ]);
+  const bridged = parseJsonOut(
+    runScript(env, [
+      'bridge-doubao',
+      '--orca-data-dir',
+      env.data,
+      '--slot',
+      'opencode2',
+      '--doubao-cmd',
+      fakeDoubao(env),
+      '--model',
+      'test-model',
+      '--effort',
+      'high',
+      '--wrapper-dir',
+      env.bin,
+      '--backup-dir',
+      backupsDir,
+    ])
+  );
+  const list = parseJsonOut(runScript(env, ['backups', '--backup-dir', backupsDir]));
+  assert.equal(list.count, 2);
+  assert.equal(list.backupDir, path.resolve(backupsDir));
+  assert.match(list.hint, /rollback --backup/);
+  const bridgeEntry = list.backups.find((b) => b.path === bridged.backup);
+  assert.ok(bridgeEntry, 'bridge backup should be listed');
+  assert.equal(bridgeEntry.bridge.slot, 'opencode2');
+  assert.equal(bridgeEntry.bridge.model, 'test-model');
+  assert.match(bridgeEntry.createdAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
 });

@@ -40,6 +40,8 @@ node "<SKILL_DIR>/scripts/orca-setup.mjs" doctor
 - 输出里的 `profile` 是当前读取的 profile（默认 `local-default`）；如果用户用的是其它 profile，给 `doctor` 和写库命令都加上 `--profile "<名称>"`；
 - `orcaProcessDataDir` 是正在运行的 Orca 进程带的数据目录；
 - `db.dbPath` 是实际会读写的 `profile-state.db`；
+- `overrideTargets` 会检查 `agentCmdOverrides` 实际指向的包装脚本是否存在、`--version` 是否返回合法 semver；`ok: false` 时按 `error` 修复；
+- `codebuddyConfigHint` 提示 `CODEBUDDY_CONFIG_DIR` 或隔离版包装脚本对应的配置目录；`commands.pwsh` / `versions.pwsh` 表示本机是否装了 PowerShell 7；
 - 确认二者一致再写库；不一致时给 `doctor` 和写库命令都加上 `--orca-data-dir "<正确目录>"`。
 
 如果 Orca 已退出且用了自定义目录，默认回退路径可能不是用户实际在用的目录；先问用户或从快捷方式参数里确认。
@@ -110,8 +112,19 @@ node "<SKILL_DIR>/scripts/orca-setup.mjs" doctor
 
 说明：
 
+- 查看已有备份：`node "<SKILL_DIR>/scripts/orca-setup.mjs" backups`（可选 `--backup-dir "<目录>"`）；输出包含每份备份的 `createdAt`、`path`、大小和 `.bridge.json` 清单信息，并给出回滚最新备份的提示。
 - 备份默认在 `~/.orca-quickstart/backups/`，可以用 `--backup-dir "<目录>"` 或环境变量 `ORCA_QUICKSTART_BACKUP_DIR` 改到其它盘（例如 D 盘）；默认只保留最近 30 份，`--keep-backups <N>` 可调整，`0` 表示不自动清理。
 - `unbridge` 会读取桥接时写下的 `<备份>.bridge.json` 清单，恢复该槽位桥接前的 `agentCmdOverrides`、`agentLaunchChoices`、`nativeChatSessionOptions`。如果桥接时用了自定义 `--backup-dir`，`unbridge` 也要传同一个 `--backup-dir`，或用 `--manifest <清单路径>` 指定。没有清单时只移除 `agentCmdOverrides` 并保留当前模型选择，不会删掉你的模型配置。
 - `rollback` 会先校验备份的 `content_hash`，不一致会拒绝恢复；回滚前会先备份当前库，并清理目标库残留的 `-wal` / `-shm` / `-journal` 文件。
 - 任何写库/写配置命令都可以先加 `--dry-run` 看计划，不会真正改文件或数据库。
 - 恢复后重新打开 Orca 检查 `doctor` 和 `agent installed`。
+
+## 11. 豆包模型列表输出混杂日志
+
+`doubao model list --json` 的 stdout 可能同时包含 `[cli-chat] {"level":"info",...}` 日志行和真正的 `{"type":"result",...}` 结果行。优先运行：
+
+```powershell
+node "<SKILL_DIR>/scripts/orca-setup.mjs" list-models --doubao-cmd "<doubao 可执行文件路径>"
+```
+
+它会忽略日志行并统一输出 `id` / `name` / `efforts`。若手动解析原始输出，只取类型为 `result` 的 JSON 对象，再读取其中的模型列表，不要对整个 stdout 直接 `JSON.parse`。

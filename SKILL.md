@@ -69,7 +69,8 @@ node "<SKILL_DIR>/scripts/orca-setup.mjs" doctor --orca-data-dir "<Orca 数据�
 
 - 如果 `orca` 不在 PATH，用 `--orca-cli "<Orca 安装目录>/resources/bin/orca.cmd"`（macOS 在 `Orca.app/Contents/Resources/bin/orca`）。
 - 如果用户在用非默认 Orca profile（不是 `local-default`），给 `doctor` 和后续写库命令都加上 `--profile "<profile名>"`。
-- 读取输出里的：`dataDir`、`profile`、`db.exists`、`db.hashOk`、`orcaRunning`、`orcaCli`、`installedAgents`、`installedError`、`commands`、`versions`。
+- 读取输出里的：`dataDir`、`profile`、`db.exists`、`db.hashOk`、`orcaRunning`、`orcaCli`、`installedAgents`、`installedError`、`commands`（含 `pwsh` 是否存在）、`versions`、`codebuddyConfigHint`、`overrideTargets`。
+- `overrideTargets` 会按槽位检查 `agentCmdOverrides` 的真实目标文件是否存在、`--version` 能否返回合法 semver；`codebuddyConfigHint` 会提示 `CODEBUDDY_CONFIG_DIR` 或隔离版包装脚本指向的配置目录。
 - 如果 `db.hashOk` 为 `false`，先告诉用户配置库校验异常，不要继续写库。
 - 如果 `installedError` 非空（例如 Orca 未运行或找不到 orca CLI），按内容提示用户先修复，不要当作“没有安装任何 CLI”。
 - 检查 Node 版本是否 ≥ 22.5；不够就先装 Node LTS。
@@ -102,7 +103,7 @@ macOS / Linux 用 `which codebuddy doubao opencode opencode2`。哪个找不到�
 #### CodeBuddy 国际版（原生槽位 `codebuddy`）
 
 1. 让用户在终端运行 `codebuddy`，在 TUI 里选 **Log in via International Site**（国际站，不要国内站），浏览器完成授权。
-2. 写配置（会保留已有 `enabledPlugins`、Orca hooks 等字段，并先备份）：
+2. 写配置（会保留已有 `enabledPlugins`、Orca hooks 等字段，并先备份）。如果设置了 `CODEBUDDY_CONFIG_DIR`，或通过包装脚本（如 `codebuddy-intl.cmd`）把国际版配置隔离到了别的目录，脚本会优先用该环境变量对应的 `settings.json`；也可以显式传 `--file "<实际 settings.json 路径>"`：
 
 ```powershell
 node "<SKILL_DIR>/scripts/orca-setup.mjs" configure-codebuddy --model deepseek-v4.1-flash --effort high --context max
@@ -146,10 +147,11 @@ doubao auth status --verify
 2. 查当前账号的模型 ID（**不要硬编码模型 ID**，它可能是账号相关的）：
 
 ```powershell
-doubao model list --json
+node "<SKILL_DIR>/scripts/orca-setup.mjs" list-models --doubao-cmd "<doubao 可执行文件路径>"
 ```
 
-  解析输出，找名称/标签里包含 **DeepSeek V4.1 Flash** 的模型，记下它的模型 ID（例如形如 `person-deepseek-v4-1-flash-xxxxxx`）。
+  这个命令会调用 `doubao model list --json` 并提取 `id` / `name` / `efforts`；豆包 CLI 的 stdout 可能混杂 `[cli-chat] {...}` 日志行，不要直接对整个输出做 `JSON.parse`。若手动解析原始输出，只取类型为 `result` 的那条 JSON 对象。
+  在返回的 `models` 里找名称/标签里包含 **DeepSeek V4.1 Flash** 的模型，记下它的模型 ID（例如形如 `person-deepseek-v4-1-flash-xxxxxx`）。
   - 如果找不到、有多个候选、或该模型不支持 `high`：停下来让用户选，不要瞎猜。
 3. 验证一次单次运行：
 
@@ -174,7 +176,8 @@ doubao -p "只回复：DOUBAO_OK" --model "<模型ID>" --effort high
 - 如果仍然没有 `opencode2`，**不要偷偷占用 `opencode` 槽位**。停下来向用户说明两条路：
   - A. 先把 `@opencode/cli` 装好并让 `opencode2` 出现在 Orca 里（推荐）；
   - B. 用户明确同意放弃原生 OpenCode 槽位，把豆包桥接到 `opencode`（这会挤掉 OpenCode 的原生入口，仍可回滚）。
-- 检查 `doctor` 输出的 `db.agentCmdOverrides`：如果 `opencode2` 已被其它工具占用，不要 `--replace` 覆盖，先问用户。
+- 检查 `doctor` 输出的 `db.agentCmdOverrides` 和 `overrideTargets`：如果 `opencode2` 已被其它工具占用，不要 `--replace` 覆盖，先问用户。
+- **已有包装器但缺默认值**：如果某个槽位的 `agentCmdOverrides` 已经指向用户自己的包装脚本，但 `db.agentLaunchChoices` / `db.nativeChatSessionOptions` 里没有该槽位的默认模型/强度，不要覆盖包装器，也不要跑 `bridge-doubao --replace`；只用 `set-defaults --agents "<槽位>=<模型>@<强度>"` 补齐默认值即可。
 
 ### 5. 写入默认模型与豆包桥接
 
@@ -198,7 +201,7 @@ node "<SKILL_DIR>/scripts/orca-setup.mjs" bridge-doubao --orca-data-dir "<Orca �
 ```
 
 - `--doubao-cmd` 可以是 `where.exe doubao`（macOS/Linux 用 `which doubao`）找到的 `doubao.cmd` / `doubao`；找不到就传绝对路径。
-- 脚本会：备份 `profile-state.db` 到 `~/.orca-quickstart/backups/`（或 `--backup-dir` 指定目录）→ 在用户目录生成 `opencode2` 包装脚本（拦截 `--version`，启动前清理 `ORCA_*` 环境变量，实际启动 `doubao acp serve --model ... --effort high`）→ 写入 `agentCmdOverrides.opencode2` → 同时写入该槽位的默认模型/强度，并在备份旁生成 `.bridge.json` 清单记录桥接前该槽位的配置。
+- 脚本会：备份 `profile-state.db` 到 `~/.orca-quickstart/backups/`（或 `--backup-dir` 指定目录）→ 在用户目录生成 `opencode2` 包装脚本（拦截 `--version`，保留 Orca 注入的环境变量，实际启动 `doubao acp serve --model ... --effort high` 并转发额外参数）→ 写入 `agentCmdOverrides.opencode2` → 同时写入该槽位的默认模型/强度，并在备份旁生成 `.bridge.json` 清单记录桥接前该槽位的配置。
 - 这一步是**非官方兼容方案**：Orca 官方没有 `doubao` 槽位；以后升级 Orca 后如果桥接失效，可以用备份回滚或重跑本 skill。
 - 记住输出里的 `backup` / `restoreManifest` 路径，后面回滚要用。
 
@@ -226,6 +229,8 @@ orca agent launch --agent opencode2 --worktree "path:<folder>" --surface chat --
 node "<SKILL_DIR>/scripts/orca-setup.mjs" session-info --orca-data-dir "<Orca 数据目录>" --session "<sessionId>"
 ```
 
+   - 如果 `orca agent launch` 长时间没有返回（单次建议最多等 60～90 秒）或报错：记录它返回的 session id（如有），用 `orca agent read <sessionId> --json --limit 5` 查看最后输出或错误，不要无限重试；仍失败就改走 GUI 验证。
+   - 测试会话如果不需要保留，先请用户在 Orca 界面里确认后删除；本 skill 的脚本不直接删除会话数据库，避免误删用户记录。
    - 如果 CLI 验证走不通（例如 Orca 终端/工作区限制），改让用户在 Orca 界面里分别新建三个 Chat 发“只回复 OK”，看着用户确认；不要假装已经验证通过。
 
 ### 7. 交付与回滚
@@ -242,6 +247,9 @@ node "<SKILL_DIR>/scripts/orca-setup.mjs" session-info --orca-data-dir "<Orca �
 ```powershell
 # 只移除桥接（保留其它配置，并恢复该槽位桥接前的配置）
 node "<SKILL_DIR>/scripts/orca-setup.mjs" unbridge --slot opencode2 --orca-data-dir "<Orca 数据目录>"
+
+# 查看备份列表（只读，包含时间、路径和桥接清单信息）
+node "<SKILL_DIR>/scripts/orca-setup.mjs" backups
 
 # 或整库恢复到某次备份（会先校验备份的 content_hash）
 node "<SKILL_DIR>/scripts/orca-setup.mjs" rollback --backup "<备份db路径>" --orca-data-dir "<Orca 数据目录>"
@@ -263,4 +271,4 @@ node "<SKILL_DIR>/scripts/orca-setup.mjs" rollback --backup "<备份db路径>" -
 
 - `references/cli-setup.md`：三个 CLI 的安装、登录、配置文件字段与验证命令。
 - `references/troubleshooting.md`：槽位不出现、桥接失败、PATH、登录站点、回滚排查。
-- `scripts/orca-setup.mjs`：本 skill 的配置助手（`doctor` / `set-defaults` / `bridge-doubao` / `unbridge` / `rollback` / `configure-codebuddy` / `configure-opencode` / `session-info`）。
+- `scripts/orca-setup.mjs`：本 skill 的配置助手（`doctor` / `set-defaults` / `bridge-doubao` / `unbridge` / `rollback` / `backups` / `list-models` / `configure-codebuddy` / `configure-opencode` / `session-info`）。
