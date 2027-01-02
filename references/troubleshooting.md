@@ -36,7 +36,12 @@
 node "<SKILL_DIR>/scripts/orca-setup.mjs" doctor
 ```
 
-- 输出里的 `dataDir` 是脚本当前使用的数据目录；
+- 输出里的 `dataDir` 是脚本当前使用的数据目录（自动优先读取 `--orca-data-dir`、`ORCA_USER_DATA_PATH`、`ORCA_USER_DATA_DIR`）；
+- **若 `dataDirMismatch` 非空**（典型症状：命令行报 `runtime_unavailable` 或打开的 Orca 里一片空白/看不到配好的豆包，因为用户点到了任务栏旧固定图标，启动了不带 `--user-data-dir` 的默认 C 盘空配置）：
+  1. 彻底退出当前空壳 Orca（含托盘图标）；
+  2. 从带 `--user-data-dir=...` 参数的开始菜单快捷方式重新打开；
+  3. 取消固定旧任务栏图标，把新打开的正确窗口重新固定到任务栏。
+- 输出里的 `portableSettings` 反映新版 Orca（1.4.330+）保存在 `<数据目录>/settings.json` 中的可迁移偏好（如 `agents.defaultAgent`）。新版 Orca 启动时会把 `settings.json` 同步回 `profile-state.db`，因此改默认智能体请在 Orca 设置界面操作或同步更新 `settings.json`，不要只改数据库里的 `defaultTuiAgent`。
 - 输出里的 `profile` 是当前读取的 profile（默认 `local-default`）；如果用户用的是其它 profile，给 `doctor` 和写库命令都加上 `--profile "<名称>"`；
 - `orcaProcessDataDir` 是正在运行的 Orca 进程带的数据目录；
 - `db.dbPath` 是实际会读写的 `profile-state.db`；
@@ -128,3 +133,17 @@ node "<SKILL_DIR>/scripts/orca-setup.mjs" list-models --doubao-cmd "<doubao 可�
 ```
 
 它会忽略日志行并统一输出 `id` / `name` / `efforts`。若手动解析原始输出，只取类型为 `result` 的 JSON 对象，再读取其中的模型列表，不要对整个 stdout 直接 `JSON.parse`。
+
+## 12. 豆包在 Orca 里只显示 1 个模型，或想从旧版 `opencode`/`opencode2` 借壳升级到原生多模型
+
+- **原因**：旧版 `opencode` / `opencode2` 借壳方案在包装脚本里固定了单个 `--model`，且 Orca 按 OpenCode 协议探测模型列表时豆包不会返回清单，因此弹窗里只显示 1 个默认模型。
+- **升级步骤（Orca 1.4.330+）**：
+  1. 按主流程用原生自定义 ACP 接入 `doubao`（参数只填 `acp serve`，不锁死 `--model`）；
+  2. 跑通一次 `orca agent launch --agent doubao` 实测，确认聊天窗右下角能切换全部模型；
+  3. 在 Orca **设置 → 智能体** 里对旧的 `OpenCode` / `OpenCode 2` 借壳点 **重置**（或退出 Orca 后执行 `unbridge --slot opencode` / `unbridge --slot opencode2`），并按需关掉多余 `OpenCode 2`、`Antigravity`、`DeepSeek Harness` 的「可用性」开关。
+
+## 13. 豆包原生自定义 ACP（`doubao`）在 Orca 里怎么设成默认？外部总控如何遥控？
+
+- Orca 1.4.330 的「默认智能体」下拉栏暂仅列出内置槽位，可先将内置默认设为免费的 `CodeBuddy` 或 `OpenCode`，手动聊天时一键切到 `Doubao` 标签；
+- 外部总控（如 Antigravity）通过 `orca agent launch --agent doubao` 直接派单，完全不依赖 Orca 内的 `antigravity` 槽位（可安全关闭 Orca 内 `Antigravity` 的可用性开关防手滑）。
+- 注意 `orca agent launch --agent doubao --json` 返回的会话 ID 位于 `result.sessionId`（内置槽位位于 `result.outcome.sessionId`）。

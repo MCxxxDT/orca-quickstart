@@ -126,6 +126,7 @@ function childEnv(env) {
     'CODEBUDDY_CONFIG_DIR',
     'ORCA_QUICKSTART_BACKUP_DIR',
     'ORCA_CLI',
+    'ORCA_USER_DATA_PATH',
     'ORCA_USER_DATA_DIR',
     'DOUBAO_CLI',
   ]) {
@@ -924,4 +925,131 @@ test('backups lists timestamped backups and bridge metadata', (t) => {
   assert.equal(bridgeEntry.bridge.slot, 'opencode2');
   assert.equal(bridgeEntry.bridge.model, 'test-model');
   assert.match(bridgeEntry.createdAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+});
+
+test('doctor honors ORCA_USER_DATA_PATH and exposes customAcpAgents & portableSettings', (t) => {
+  const env = setup(t, {
+    customAcpAgents: [{ id: 'doubao', name: 'Doubao', command: 'doubao', args: ['acp', 'serve'] }],
+    disabledTuiAgents: ['antigravity', 'dsh'],
+  });
+  fs.writeFileSync(
+    path.join(env.data, 'settings.json'),
+    JSON.stringify({ 'agents.defaultAgent': 'codebuddy', 'agents.openAs': 'chat' }),
+    'utf8'
+  );
+  const out = parseJsonOut(
+    runScript(env, ['doctor', '--orca-cli', fakeOrca(env)], {
+      env: { ...childEnv(env), ORCA_USER_DATA_PATH: env.data },
+    })
+  );
+  assert.equal(out.dataDir, path.resolve(env.data));
+  assert.equal(out.db.hashOk, true);
+  assert.equal(out.db.customAcpAgents.length, 1);
+  assert.equal(out.db.customAcpAgents[0].id, 'doubao');
+  assert.deepEqual(out.db.disabledTuiAgents, ['antigravity', 'dsh']);
+  assert.equal(out.portableSettings.defaultAgent, 'codebuddy');
+});
+
+test('add-custom-acp and remove-custom-acp support dry-run, replace guard, and backup', (t) => {
+  const env = setup(t);
+  const doubao = fakeDoubao(env);
+  const backupsDir = path.join(env.root, 'backups');
+
+  const dry = parseJsonOut(
+    runScript(env, [
+      'add-custom-acp',
+      '--orca-data-dir',
+      env.data,
+      '--id',
+      'doubao',
+      '--name',
+      'Doubao',
+      '--command',
+      doubao,
+      '--args',
+      'acp,serve',
+      '--dry-run',
+      '--backup-dir',
+      backupsDir,
+    ])
+  );
+  assert.equal(dry.dryRun, true);
+  assert.deepEqual(dry.plan.entry.args, ['acp', 'serve']);
+  assert.equal(readSettingsDb(profileDb(env)).settings.customAcpAgents, undefined);
+
+  const added = parseJsonOut(
+    runScript(env, [
+      'add-custom-acp',
+      '--orca-data-dir',
+      env.data,
+      '--id',
+      'doubao',
+      '--name',
+      'Doubao',
+      '--command',
+      doubao,
+      '--args',
+      'acp,serve',
+      '--backup-dir',
+      backupsDir,
+    ])
+  );
+  assert.equal(added.ok, true);
+  assert.ok(fs.existsSync(added.backup));
+  const afterAdd = readSettingsDb(profileDb(env));
+  assert.equal(afterAdd.hashOk, true);
+  assert.equal(afterAdd.settings.customAcpAgents.length, 1);
+  assert.equal(afterAdd.settings.customAcpAgents[0].id, 'doubao');
+
+  const dup = runScript(env, [
+    'add-custom-acp',
+    '--orca-data-dir',
+    env.data,
+    '--id',
+    'doubao',
+    '--command',
+    doubao,
+    '--backup-dir',
+    backupsDir,
+  ]);
+  assert.notEqual(dup.status, 0);
+  assert.match(dup.stderr, /已存在/);
+
+  const replaced = parseJsonOut(
+    runScript(env, [
+      'add-custom-acp',
+      '--orca-data-dir',
+      env.data,
+      '--id',
+      'doubao',
+      '--name',
+      '豆包',
+      '--command',
+      doubao,
+      '--args',
+      'acp serve',
+      '--replace',
+      '--backup-dir',
+      backupsDir,
+    ])
+  );
+  assert.equal(replaced.replaced, true);
+  assert.equal(readSettingsDb(profileDb(env)).settings.customAcpAgents[0].name, '豆包');
+
+  const removed = parseJsonOut(
+    runScript(env, [
+      'remove-custom-acp',
+      '--orca-data-dir',
+      env.data,
+      '--id',
+      'doubao',
+      '--backup-dir',
+      backupsDir,
+    ])
+  );
+  assert.equal(removed.found, true);
+  assert.ok(fs.existsSync(removed.backup));
+  const afterRemove = readSettingsDb(profileDb(env));
+  assert.equal(afterRemove.hashOk, true);
+  assert.deepEqual(afterRemove.settings.customAcpAgents, []);
 });

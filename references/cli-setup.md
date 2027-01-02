@@ -87,9 +87,8 @@ Orca 1.4.x 原生支持 CodeBuddy（`codebuddy` 槽位，启动时使用 `codebu
 
 ### 选哪个 npm 包
 
-- **推荐** `@opencode/cli`：同时提供 `opencode` 和 `opencode2` 两个命令；`opencode2` 对应 Orca 的第二个槽位，正好可以留给豆包桥接。
-- 旧包 `opencode-ai`：只有 `opencode` 命令；能用 Orca 的 `opencode` 槽位，但不会带来 `opencode2` 槽位。
-- 如果用户已经装了 OpenCode Desktop 且能正常用，也不必强行卸载；只要 `opencode` 命令可用即可，但为了有 `opencode2` 槽位仍建议装 `@opencode/cli`。
+- **已安装 OpenCode Desktop**：Windows 下通常自带 `%LOCALAPPDATA%\Programs\ai.opencode.desktop\resources\opencode-cli.exe`（v2.x），无需再通过 npm 重复安装；在 PATH 中的个人 bin 目录放一个 `opencode.cmd` 调用该 exe 即可让 Orca 识别原生 `opencode` 槽位。
+- **未安装桌面端**：推荐安装 `@opencode/cli`（同时提供 `opencode` 和 `opencode2` 两个命令）。若在 Orca 1.4.330+ 上走原生自定义 ACP 接入豆包，则不再强依赖 `opencode2` 槽位。
 
 ```powershell
 npm install -g @opencode/cli
@@ -162,7 +161,7 @@ Orca 原生支持 `opencode` 槽位，无需 `agentCmdOverrides`。重启 Orca �
 
 ---
 
-## 3. 豆包 CLI（Orca 无原生槽位，借 `opencode2` 桥接）
+## 3. 豆包 CLI（Orca 1.4.330+ 首选原生自定义 ACP，旧版兜底 `opencode2` 借壳）
 
 ### 安装与登录
 
@@ -197,15 +196,32 @@ doubao -p "只回复：DOUBAO_OK" --model "<模型ID>" --effort high
 
 豆包 CLI 支持的 `--effort`：`none | minimal | low | medium | high | xhigh | max`（以模型实际支持为准）。
 
-### ACP 与桥接
+### ACP 接入（首选官方原生自定义 ACP，旧版兜底借壳）
 
-豆包 CLI 自带官方 ACP 服务命令（Orca 需要的协议入口）：
+豆包 CLI 自带官方标准 ACP v1 服务命令：
 
 ```powershell
-doubao acp serve --model "<模型ID>" --effort high
+doubao acp serve
 ```
 
-但 Orca 1.4.x 的内置 agent 列表没有 `doubao`，也没有官方“注册自定义 ACP agent”的入口。所以本 skill 使用**可回滚的兼容方案**：
+#### 方案 A（首选 · Orca 1.4.330+ 原生自定义 ACP，完整解锁账号内全部 20+ 模型）
+
+Orca 1.4.330+ 已内置官方「自定义 ACP 智能体（`customAcpAgents`）」支持：
+
+1. **界面直配（免重启）**：Orca **设置 → 智能体 → 添加智能体 → 自定义智能体 → 聊天界面（ACP）**，填写：
+   - 名称：`Doubao`；ID：`doubao`
+   - 命令：`<doubao.cmd 或 doubao 绝对路径>`（如 Windows 自定义隔离目录包装脚本 `D:\APP\Agent\bin\doubao.cmd`）
+   - 参数：`acp serve`（**不要附加 `--model` 锁死单模型**，否则无法自由切换账号内的其他模型）
+   - 点 **测试连接** 确认返回 `doubao v2.x.x`，再点 **添加智能体**。
+2. **脚本写入（先完全退出 Orca，自动备份）**：
+   ```powershell
+   node "<SKILL_DIR>/scripts/orca-setup.mjs" add-custom-acp --orca-data-dir "<Orca 数据目录>" --id doubao --name Doubao --command "<doubao 路径>" --args "acp,serve"
+   ```
+3. **验证与多模型解锁**：通过 `orca agent launch --agent doubao --worktree "path:<folder>" --surface chat --prompt "只回复：DOUBAO_OK" --json` 跑通首次会话后，Orca 聊天界面右下角选择器会自动列出豆包账号上报的全部模型（如 DeepSeek V4.1 Flash / V4 Pro、Qwen 4 Max、GLM 5.4、Kimi K3.1 Pro、MiniMax M4、豆包 2.2 Turbo 等）与推理强度滑块。
+
+#### 方案 B（兼容兜底 · 旧版 Orca 无自定义 ACP 入口时借壳 `opencode2`）
+
+旧版 Orca 1.4.x 若尚无「添加智能体 → 自定义智能体」入口，可继续使用 `opencode2` 可回滚兼容桥接：
 
 1. 在 `~/.orca-quickstart` 或 `%LOCALAPPDATA%\orca-quickstart\bin`（可用 `--wrapper-dir` 覆盖）生成一个 `opencode2.cmd` / `opencode2.sh` 包装脚本：
    - `--version` / `-v` 返回豆包 CLI 的版本号（必须是纯 semver，如 `2.41.1`），用于通过 Orca 的版本探测；

@@ -198,6 +198,9 @@ function resolveOrcaDataDir(opts) {
   if (opts['orca-data-dir']) {
     return path.resolve(expandHome(opts['orca-data-dir']));
   }
+  if (process.env.ORCA_USER_DATA_PATH) {
+    return path.resolve(expandHome(process.env.ORCA_USER_DATA_PATH));
+  }
   if (process.env.ORCA_USER_DATA_DIR) {
     return path.resolve(expandHome(process.env.ORCA_USER_DATA_DIR));
   }
@@ -514,10 +517,28 @@ function readSettingsSummary(dataDir, profile = 'local-default') {
     revision: info.revision,
     hashOk: info.hashOk,
     defaultTuiAgent: s.defaultTuiAgent ?? null,
+    disabledTuiAgents: Array.isArray(s.disabledTuiAgents) ? s.disabledTuiAgents : [],
+    customAcpAgents: Array.isArray(s.customAcpAgents) ? s.customAcpAgents : [],
     agentCmdOverrides: s.agentCmdOverrides ?? {},
     agentLaunchChoices: s.agentLaunchChoices ?? {},
     nativeChatSessionOptions: s.nativeChatSessionOptions ?? {},
   };
+}
+
+function readPortableSettings(dataDir) {
+  const file = path.join(dataDir, 'settings.json');
+  if (!fs.existsSync(file)) return { path: file, exists: false, defaultAgent: null };
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+    return {
+      path: file,
+      exists: true,
+      defaultAgent: parsed?.['agents.defaultAgent'] ?? null,
+      openAs: parsed?.['agents.openAs'] ?? null,
+    };
+  } catch (e) {
+    return { path: file, exists: true, parseError: e.message };
+  }
 }
 
 function expandEnvHint(raw) {
@@ -665,13 +686,28 @@ function cmdDoctor(opts) {
     }
   }
 
+  const runningEffectiveDataDir = proc.running
+    ? path.resolve(proc.dataDir || defaultOrcaDataDir())
+    : null;
+  const dataDirMismatch =
+    runningEffectiveDataDir && normalizePath(runningEffectiveDataDir) !== normalizePath(dataDir)
+      ? {
+          configuredDataDir: dataDir,
+          runningDataDir: runningEffectiveDataDir,
+          warning:
+            '当前运行的 Orca 窗口使用的数据目录与目标配置目录不一致（常见于误点了未带 --user-data-dir 参数的任务栏旧图标）。请退出当前 Orca 并使用带正确数据目录参数的快捷方式重新打开。',
+        }
+      : null;
+
   const out = {
     platform: process.platform,
     node: process.version,
     orcaRunning: proc.running,
     orcaProcessDataDir: proc.dataDir || null,
     dataDir,
+    dataDirMismatch,
     profile,
+    portableSettings: readPortableSettings(dataDir),
     db: dbSummary,
     codebuddyConfigHint: detectCodebuddyConfigHint(dbSummary),
     overrideTargets: inspectOverrideTargets(dbSummary),
@@ -1569,11 +1605,142 @@ function cmdSessionInfo(opts) {
   }
 }
 
+function parseArgsList(raw, fallback = ['acp', 'serve']) {
+  if (raw === undefined || raw === null || raw === '') return [...fallback];
+  const s = String(raw).trim();
+  if (!s) return [];
+  if (s.startsWith('[')) {
+    const parsed = JSON.parse(s);
+    if (!Array.isArray(parsed) || !parsed.every((x) => typeof x === 'string')) {
+      throw new Error('--args 的 JSON 格式必须是字符串数组');
+    }
+    return parsed;
+  }
+  return s.includes(',')
+    ? s.split(',').map((x) => x.trim()).filter(Boolean)
+    : s.split(/\s+/).filter(Boolean);
+}
+
+function cmdAddCustomAcp(opts) {
+  const dataDir = resolveOrcaDataDir(opts);
+  const profile = resolveProfile(opts);
+  const dbPath = profileDbPath(dataDir, profile);
+  const id = String(opts.id || 'doubao').trim().toLowerCase();
+  if (!/^[a-z0-9][a-z0-9-]*$/.test(id)) {
+    throw new Error(`非法自定义智能体 ID: ${id}（只允许字母、数字和连字符）`);
+  }
+  if (['codebuddy', 'antigravity', 'opencode', 'opencode2', 'dsh'].includes(id)) {
+    throw new Error(`ID "${id}" 与 Orca 内置槽位冲突，请换用独立 ID（如 doubao）。`);
+  }
+  const name = String(opts.name || (id === 'doubao' ? 'Doubao' : id)).trim();
+  if (!name) throw new Error('--name 不能为空');
+
+  let command = opts.command || opts['doubao-cmd'];
+  if (!command && id === 'doubao') {
+    command = resolveDoubaoCommand(opts);
+  } else if (command) {
+    const p = path.resolve(expandHome(command));
+    if (fs.existsSync(p)) command = p;
+    else {
+      const hit = findOnPath([command]);
+      if (hit) command = hit;
+      else throw new Error(`找不到命令: ${command}`);
+    }
+  } else {
+    throw new Error('缺少 --command <可执行文件路径>');
+  }
+
+  const args = parseArgsList(opts.args, ['acp', 'serve']);
+  assertCanEditDataDir(dataDir, opts);
+
+  const info = loadSettings(dbPath, true);
+  const s = info.settings;
+  const list = Array.isArray(s.customAcpAgents) ? cloneJson(s.customAcpAgents) : [];
+  const idx = list.findIndex((x) => x && String(x.id || '').toLowerCase() === id);
+  if (idx >= 0 && !opts.replace) {
+    throw new Error(
+      `customAcpAgents 中已存在 ID "${id}"。确认要覆盖请追加 --replace；原数据库会先备份。`
+    );
+  }
+
+  const entry = { id, name, command, args };
+  const plan = {
+    dataDir,
+    profile,
+    dbPath,
+    entry,
+    replaced: idx >= 0,
+    previous: idx >= 0 ? list[idx] : null,
+    backupNeeded: true,
+    backupDir: resolveBackupDir(opts),
+  };
+  if (opts['dry-run']) {
+    console.log(JSON.stringify({ ok: true, dryRun: true, plan }, null, 2));
+    return;
+  }
+
+  const backup = makeBackup(dbPath, `profile-state-before-custom-acp-${id}`, opts);
+  if (idx >= 0) list[idx] = entry;
+  else list.push(entry);
+  s.customAcpAgents = list;
+  const saved = saveSettings(dbPath, s);
+  console.log(
+    JSON.stringify(
+      {
+        ok: true,
+        ...plan,
+        backup,
+        revision: saved.revision,
+        note: '原生自定义 ACP 智能体已写入 Orca；重启 Orca 后即可直接拉取该智能体上报的完整模型列表。',
+      },
+      null,
+      2
+    )
+  );
+}
+
+function cmdRemoveCustomAcp(opts) {
+  const dataDir = resolveOrcaDataDir(opts);
+  const profile = resolveProfile(opts);
+  const dbPath = profileDbPath(dataDir, profile);
+  const id = String(opts.id || 'doubao').trim().toLowerCase();
+  assertCanEditDataDir(dataDir, opts);
+  const info = loadSettings(dbPath, true);
+  const s = info.settings;
+  const list = Array.isArray(s.customAcpAgents) ? cloneJson(s.customAcpAgents) : [];
+  const idx = list.findIndex((x) => x && String(x.id || '').toLowerCase() === id);
+  const plan = {
+    dataDir,
+    profile,
+    dbPath,
+    id,
+    found: idx >= 0,
+    removed: idx >= 0 ? list[idx] : null,
+    backupNeeded: idx >= 0,
+    backupDir: resolveBackupDir(opts),
+  };
+  if (opts['dry-run']) {
+    console.log(JSON.stringify({ ok: true, dryRun: true, plan }, null, 2));
+    return;
+  }
+  if (idx < 0) {
+    console.log(JSON.stringify({ ok: true, ...plan, backup: null, revision: info.revision }, null, 2));
+    return;
+  }
+  const backup = makeBackup(dbPath, `profile-state-before-remove-custom-acp-${id}`, opts);
+  list.splice(idx, 1);
+  s.customAcpAgents = list;
+  const saved = saveSettings(dbPath, s);
+  console.log(JSON.stringify({ ok: true, ...plan, backup, revision: saved.revision }, null, 2));
+}
+
 const HELP = `orca-quickstart helper
 
 用法:
   node scripts/orca-setup.mjs doctor [--orca-data-dir <dir>] [--orca-cli <path>] [--profile <name>]
   node scripts/orca-setup.mjs set-defaults --agents "codebuddy=deepseek-v4.1-flash@high,opencode=opencode/deepseek-v4.1-flash-free@high" [--dry-run]
+  node scripts/orca-setup.mjs add-custom-acp --id doubao --name Doubao --command <doubao 路径> --args "acp,serve" [--replace] [--dry-run]
+  node scripts/orca-setup.mjs remove-custom-acp --id doubao [--dry-run]
   node scripts/orca-setup.mjs bridge-doubao --slot opencode2 --doubao-cmd <doubao 路径> --model <doubao模型ID> --effort high [--replace] [--dry-run] [--wrapper-dir <dir>]
   node scripts/orca-setup.mjs unbridge --slot opencode2 [--dry-run] [--manifest <桥接清单>] [--backup <备份db>]
   node scripts/orca-setup.mjs rollback --backup <备份db路径> [--dry-run]
@@ -1584,13 +1751,14 @@ const HELP = `orca-quickstart helper
   node scripts/orca-setup.mjs session-info --session <Orca sessionId> [--orca-data-dir <dir>]
 
 数据库相关命令通用选项:
-  --orca-data-dir <dir>   自定义 Orca 数据目录（其下应有 profiles/<profile>/profile-state.db）
+  --orca-data-dir <dir>   自定义 Orca 数据目录（默认自动识别 ORCA_USER_DATA_PATH / ORCA_USER_DATA_DIR）
   --profile <name>        Orca profile 名，默认 local-default
   --backup-dir <dir>      备份目录，默认 ~/.orca-quickstart/backups/，也可用 ORCA_QUICKSTART_BACKUP_DIR 指定
   --keep-backups <N>      最多保留最近 N 份数据库备份，默认 30；0 表示不自动清理
 
 所有会改 profile-state.db 的命令都要求：先完全退出 Orca。
-unbridge 会优先读取桥接时生成的 .bridge.json 清单，恢复该槽位桥接前的配置；找不到清单时只移除 agentCmdOverrides 并保留当前模型选择。
+Orca 1.4.330+ 推荐用 add-custom-acp（或在设置界面「添加智能体 → 自定义智能体」）原生接入豆包 ACP，可完整展示豆包账号下全部模型。
+旧版 Orca 仍可用 bridge-doubao 借壳 opencode2；unbridge 会优先按 .bridge.json 清单恢复桥接前配置。
 rollback 会先校验备份的 content_hash，校验失败会拒绝恢复。
 `;
 
@@ -1612,6 +1780,12 @@ function main() {
       break;
     case 'set-defaults':
       cmdSetDefaults(opts);
+      break;
+    case 'add-custom-acp':
+      cmdAddCustomAcp(opts);
+      break;
+    case 'remove-custom-acp':
+      cmdRemoveCustomAcp(opts);
       break;
     case 'bridge-doubao':
       cmdBridgeDoubao(opts);

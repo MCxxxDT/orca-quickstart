@@ -11,18 +11,17 @@ description: >-
 
 把 Orca 配好，让新手打开就能用三个免费 CLI：
 
-| CLI | Orca 槽位 | 接入方式 | 默认模型 / 强度 |
+| CLI | Orca 槽位 / ID | 接入方式 | 默认模型 / 强度 |
 | --- | --- | --- | --- |
 | CodeBuddy 国际版 | `codebuddy` | **官方原生** | `deepseek-v4.1-flash` / `high` |
 | OpenCode CLI | `opencode` | **官方原生** | `opencode/deepseek-v4.1-flash-free` / `high` |
-| 豆包 CLI | `opencode2`（借壳） | `agentCmdOverrides` 桥接，**非官方但可回滚** | `DeepSeek V4.1 Flash` 实际模型 ID / `high` |
-| Antigravity | `antigravity` | **不要动，不要主动启动**（避免消耗额度） | 保持原样 |
+| 豆包 CLI | **首选 `doubao`（原生自定义 ACP）**<br>旧版 Orca 兜底 `opencode2`（借壳） | **Orca 1.4.330+ 官方原生自定义 ACP**（完整解锁账号内全部 20+ 异构模型）；旧版 Orca 用 `agentCmdOverrides` 桥接，均可回滚 | 账号内全部模型自由切换（常用 `DeepSeek V4.1 Flash` / `high`） |
+| Antigravity / DeepSeek Harness | `antigravity` / `dsh` | **不要主动启动**（避免误扣主额度；外部主对话通过 `orca` CLI 遥控，无需开启 Orca 内 `antigravity` 槽位；可在设置页关掉可见性开关） | 保持关闭或不动 |
 
 ## 红线（必须遵守）
 
-- **官方优先**：CodeBuddy、OpenCode 走 Orca 原生槽位；不要为了“统一入口”乱改原生 agent 命令。
-- **豆包没有原生 Orca 槽位**：只能借用空闲的 `opencode2` 槽位做桥接，必须先向用户说明这是非官方兼容方案、可回滚，并得到同意（用户已明确说“全接”时可视为同意，但要在回复里点明）。
-- **不占 `codebuddy` 槽位**，不碰 `antigravity`。
+- **官方原生优先**：CodeBuddy、OpenCode 走 Orca 原生槽位；**豆包在 Orca 1.4.330+ 上优先走官方「自定义 ACP 智能体（`customAcpAgents`）」原生接入**（完整展示豆包账号里的全部模型，零借壳）；仅当旧版 Orca 无自定义 ACP 入口时，才退回借用空闲 `opencode2` 槽位（且须先告知用户并保留备份可回滚）。
+- **不占 `codebuddy` 槽位**，不主动启动 `antigravity` 或用户明确禁用的客户端（如 `dsh`）。外部主对话（如 Antigravity）通过 `orca` CLI 直接遥控 Orca，完全不需要在 Orca 内启用 `antigravity` 槽位。
 - **不改 Orca 数据目录**，不做软链接 / 目录联接，不删用户文件，不改无关软件。
 - **不主动安装或切换到付费模型**：模型不可用、免费额度用完或要求登录付费时，停下来告诉用户，不要擅自换付费模型。
 - **改 Orca 配置前必须**：完全退出 Orca → 备份 `profile-state.db` → 再写库。Orca 运行时直接改库会被覆盖。
@@ -48,8 +47,8 @@ description: >-
 如果用户还没说清楚，先用 1～3 句话确认：
 
 1. 要接入的是不是这三个：**CodeBuddy 国际版、豆包 CLI、OpenCode CLI**？
-2. 是否接受**豆包借用 `opencode2` 槽位**（非官方桥接，会先备份，可一条命令回滚）？
-3. 之前是否已经在 `opencode2` 上放了别的工具？如果占用，不能直接覆盖，要停下来让用户选一个空闲槽位。
+2. Orca 版本是否支持原生「添加自定义 ACP 智能体」（1.4.330+ 推荐直接原生接入豆包，可完整解锁账号内全部模型）；若是旧版 Orca，是否接受**豆包借用 `opencode2` 槽位**（非官方桥接，会先备份，可一键回滚）？
+3. 是否希望顺手在 Orca 设置里关闭 `Antigravity` / `DeepSeek Harness` 等不想误点的槽位可见性？
 
 > 用户已明确说“全接 / 按你说的做”时，不要重复追问，直接继续，但在最终回复里说明豆包是借壳方案。
 
@@ -69,7 +68,8 @@ node "<SKILL_DIR>/scripts/orca-setup.mjs" doctor --orca-data-dir "<Orca 数据�
 
 - 如果 `orca` 不在 PATH，用 `--orca-cli "<Orca 安装目录>/resources/bin/orca.cmd"`（macOS 在 `Orca.app/Contents/Resources/bin/orca`）。
 - 如果用户在用非默认 Orca profile（不是 `local-default`），给 `doctor` 和后续写库命令都加上 `--profile "<profile名>"`。
-- 读取输出里的：`dataDir`、`profile`、`db.exists`、`db.hashOk`、`orcaRunning`、`orcaCli`、`installedAgents`、`installedError`、`commands`（含 `pwsh` 是否存在）、`versions`、`codebuddyConfigHint`、`overrideTargets`。
+- 读取输出里的：`dataDir`、`dataDirMismatch`、`profile`、`portableSettings`、`db.exists`、`db.hashOk`、`db.customAcpAgents`、`orcaRunning`、`orcaCli`、`installedAgents`、`installedError`、`commands`（含 `pwsh` 是否存在）、`versions`、`codebuddyConfigHint`、`overrideTargets`。
+- 脚本已自动识别 Orca 官方环境变量 `ORCA_USER_DATA_PATH`（及 `ORCA_USER_DATA_DIR`）。**若 `dataDirMismatch` 非空**（例如环境变量指向 D 盘自定义目录，但用户误点了未带 `--user-data-dir` 的任务栏旧图标导致窗口进到 C 盘空配置），先让用户彻底退出当前空壳窗口，从带参数的开始菜单快捷方式重开（并重新固定任务栏），不要在错位状态下继续操作。
 - `overrideTargets` 会按槽位检查 `agentCmdOverrides` 的真实目标文件是否存在、`--version` 能否返回合法 semver；`codebuddyConfigHint` 会提示 `CODEBUDDY_CONFIG_DIR` 或隔离版包装脚本指向的配置目录。
 - 如果 `db.hashOk` 为 `false`，先告诉用户配置库校验异常，不要继续写库。
 - 如果 `installedError` 非空（例如 Orca 未运行或找不到 orca CLI），按内容提示用户先修复，不要当作“没有安装任何 CLI”。
@@ -89,7 +89,7 @@ npm install -g @opencode/cli
 
 - CodeBuddy 包名是 `@tencent-ai/codebuddy-code`。
 - 豆包包名是 `@bytedance/doubao-cli`。
-- OpenCode 建议装 `@opencode/cli`（会提供 `opencode` 与 `opencode2` 两个命令），这样 Orca 才有两个 OpenCode 相关槽位可用；不要装成只有 `opencode` 的旧包还指望出现 `opencode2`。
+- OpenCode：如果本机已安装 **OpenCode Desktop**，可直接复用其内置的 `opencode-cli.exe`（在 PATH 目录建轻量包装脚本 `opencode.cmd` 即可，无需重复 npm 安装）；未安装桌面端则安装 `@opencode/cli`（同时提供 `opencode` 和 `opencode2`）。走原生自定义 ACP 接入豆包时，不再强依赖 `opencode2` 槽位。
 - 安装完确认 npm 全局 bin 在 PATH：
 
 ```powershell
@@ -194,15 +194,33 @@ node "<SKILL_DIR>/scripts/orca-setup.mjs" set-defaults --orca-data-dir "<Orca �
 - 若 OpenCode 实际免费模型名不同，把 `opencode=...` 换成真实 ID。
 - 如果用户不用自定义数据目录，可去掉 `--orca-data-dir`。
 
-#### 5.2 豆包桥接到 `opencode2`
+#### 5.2 接入豆包（优先原生自定义 ACP，旧版 Orca 兜底借壳）
+
+**路径 A（首选 · Orca 1.4.330+ 原生自定义 ACP，完整解锁豆包全部 20+ 模型）**：
+
+方式 1（Orca 运行中直接用界面，免重启）：打开 **设置 → 智能体 → 添加智能体 → 自定义智能体 → 聊天界面（ACP）**：
+- 名称：`Doubao`；ID：`doubao`；
+- 命令：`<doubao 可执行文件路径>`（例如 `D:\APP\Agent\bin\doubao.cmd` 或 `where.exe doubao` 找到的路径）；
+- 参数：`acp serve`（**不要写死 `--model`**，这样 Orca 就能通过标准 ACP 握手直接拉出豆包账号里的全部模型和推理强度滑块）；
+- 点 **测试连接** 确认返回 `doubao v2.x.x`，再点 **添加智能体**。
+
+方式 2（完全退出 Orca 后用脚本自动写入并备份）：
+
+```powershell
+node "<SKILL_DIR>/scripts/orca-setup.mjs" add-custom-acp --orca-data-dir "<Orca 数据目录>" --id doubao --name Doubao --command "<doubao 可执行文件路径>" --args "acp,serve"
+```
+
+> 如果用户之前做过旧版 `opencode` / `opencode2` 豆包借壳，先在原生 `doubao` 实测通过后，再移除旧的 `agentCmdOverrides`（界面点「重置」或退出后执行 `unbridge --slot opencode` / `unbridge --slot opencode2`），即可干净迁回官方原生，零残留。
+> 注意：Orca 1.4.330 的「默认智能体」下拉列表暂仅显示内置槽位（保存在 `<数据目录>/settings.json` 的 `agents.defaultAgent`）；可先将内置默认设为 `codebuddy` 或 `opencode`，需要豆包时一键切到 `Doubao` 标签（或由外部总控直接 `--agent doubao` 派单）。
+
+**路径 B（兜底 · 旧版 Orca 无自定义 ACP 入口时借用 `opencode2` 槽位）**：
 
 ```powershell
 node "<SKILL_DIR>/scripts/orca-setup.mjs" bridge-doubao --orca-data-dir "<Orca 数据目录>" --slot opencode2 --doubao-cmd "<doubao 可执行文件路径>" --model "<豆包 DeepSeek V4.1 Flash 模型ID>" --effort high
 ```
 
 - `--doubao-cmd` 可以是 `where.exe doubao`（macOS/Linux 用 `which doubao`）找到的 `doubao.cmd` / `doubao`；找不到就传绝对路径。
-- 脚本会：备份 `profile-state.db` 到 `~/.orca-quickstart/backups/`（或 `--backup-dir` 指定目录）→ 在用户目录生成 `opencode2` 包装脚本（拦截 `--version`，保留 Orca 注入的环境变量，实际启动 `doubao acp serve --model ... --effort high` 并转发额外参数）→ 写入 `agentCmdOverrides.opencode2` → 同时写入该槽位的默认模型/强度，并在备份旁生成 `.bridge.json` 清单记录桥接前该槽位的配置。
-- 这一步是**非官方兼容方案**：Orca 官方没有 `doubao` 槽位；以后升级 Orca 后如果桥接失效，可以用备份回滚或重跑本 skill。
+- 脚本会：备份 `profile-state.db` 到 `~/.orca-quickstart/backups/`（或 `--backup-dir` 指定目录）→ 在用户目录生成 `opencode2` 包装脚本 → 写入 `agentCmdOverrides.opencode2` → 写入默认模型/强度并生成 `.bridge.json` 清单。
 - 记住输出里的 `backup` / `restoreManifest` 路径，后面回滚要用。
 
 ### 6. 重启 Orca 并验证
@@ -219,10 +237,14 @@ node "<SKILL_DIR>/scripts/orca-setup.mjs" bridge-doubao --orca-data-dir "<Orca �
 ```powershell
 orca agent launch --agent codebuddy --worktree "path:<folder>" --surface chat --prompt "只回复：CODEBUDDY_OK" --json
 orca agent launch --agent opencode --worktree "path:<folder>" --surface chat --prompt "只回复：OPENCODE_OK" --json
-orca agent launch --agent opencode2 --worktree "path:<folder>" --surface chat --prompt "只回复：DOUBAO_OK" --json
+# 原生自定义 ACP 豆包（首选）：
+orca agent launch --agent doubao --worktree "path:<folder>" --surface chat --prompt "只回复：DOUBAO_OK" --json
+# 旧版借壳豆包（仅兜底方案）：
+# orca agent launch --agent opencode2 --worktree "path:<folder>" --surface chat --prompt "只回复：DOUBAO_OK" --json
 ```
 
-   - 用 `orca agent read <sessionId> --json --limit 5`（或根据 `--json` 返回的 session id）确认回复包含对应 `_OK`。
+   - 注意：原生自定义 ACP（`--agent doubao`）的 `--json` 返回中会话 ID 字段在 `result.sessionId`（内置槽位在 `result.outcome.sessionId`），读取回复统一用 `orca agent read orca_session_id:<sessionId> --json --limit 5`。
+   - 原生 `doubao` 首次成功会话后，在 Orca 聊天窗右下角模型选择器里即可看到豆包账号上报的全部模型与推理强度滑块。
    - 如果需要确认实际带入的模型/强度，可用：
 
 ```powershell
@@ -237,15 +259,15 @@ node "<SKILL_DIR>/scripts/orca-setup.mjs" session-info --orca-data-dir "<Orca �
 
 完成后用小白能懂的话告诉用户：
 
-- 现在 Orca 里哪个名字对应哪个 CLI（CodeBuddy = 国际版；OpenCode = OpenCode CLI；`opencode2` 那个入口实际跑豆包）。
-- 三个入口默认都是 **DeepSeek V4.1 Flash + high**。
-- 豆包是借 `opencode2` 槽位的非官方桥接，但改前有备份、可回滚。
-- Antigravity 没有被启动或改动。
-
-回滚豆包桥接（任选其一，先完全退出 Orca）：
+- 现在 Orca 里哪个名字对应哪个 CLI（`CodeBuddy` = 国际版；`OpenCode` = 真 OpenCode CLI；`Doubao` = 豆包原生 ACP 完整多模型，或旧版兜底 `opencode2`）。
+- 如用户希望彻底防止手滑误点，提醒可在 **设置 → 智能体** 里把不用的 `Antigravity` / `DeepSeek Harness` / 多余的 `OpenCode 2` 可用性开关关掉；外部主对话通过 `orca` CLI 直接遥控这三位工人，完全不依赖 Orca 内的 `Antigravity` 槽位。
+- 移除/回滚方式（先完全退出 Orca）：
 
 ```powershell
-# 只移除桥接（保留其它配置，并恢复该槽位桥接前的配置）
+# 移除原生自定义 ACP 豆包（自动备份）
+node "<SKILL_DIR>/scripts/orca-setup.mjs" remove-custom-acp --id doubao --orca-data-dir "<Orca 数据目录>"
+
+# 旧版借壳移除（保留其它配置，并恢复该槽位桥接前的配置）
 node "<SKILL_DIR>/scripts/orca-setup.mjs" unbridge --slot opencode2 --orca-data-dir "<Orca 数据目录>"
 
 # 查看备份列表（只读，包含时间、路径和桥接清单信息）
@@ -271,4 +293,4 @@ node "<SKILL_DIR>/scripts/orca-setup.mjs" rollback --backup "<备份db路径>" -
 
 - `references/cli-setup.md`：三个 CLI 的安装、登录、配置文件字段与验证命令。
 - `references/troubleshooting.md`：槽位不出现、桥接失败、PATH、登录站点、回滚排查。
-- `scripts/orca-setup.mjs`：本 skill 的配置助手（`doctor` / `set-defaults` / `bridge-doubao` / `unbridge` / `rollback` / `backups` / `list-models` / `configure-codebuddy` / `configure-opencode` / `session-info`）。
+- `scripts/orca-setup.mjs`：本 skill 的配置助手（`doctor` / `set-defaults` / `add-custom-acp` / `remove-custom-acp` / `bridge-doubao` / `unbridge` / `rollback` / `backups` / `list-models` / `configure-codebuddy` / `configure-opencode` / `session-info`）。

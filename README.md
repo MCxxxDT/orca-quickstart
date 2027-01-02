@@ -3,11 +3,11 @@
 让零基础用户把 Orca 配到“开箱即用”的 Agent Skill。包含：
 
 - **CodeBuddy 国际版** → Orca 原生 `codebuddy` 槽位
-- **OpenCode CLI** → Orca 原生 `opencode` 槽位
-- **豆包 CLI** → 借用空闲的 `opencode2` 槽位（非官方但可回滚的桥接）
-- 统一默认：**DeepSeek V4.1 Flash + high**（具体模型 ID 以各自 CLI 当前列表为准）
+- **OpenCode CLI** → Orca 原生 `opencode` 槽位（支持直接复用 OpenCode Desktop 内置 CLI）
+- **豆包 CLI** → **Orca 1.4.330+ 官方原生自定义 ACP（`doubao`，完整解锁账号内全部 20+ 模型与推理强度）**；旧版 Orca 保留 `opencode2` 借壳兜底
+- 统一默认免费主力：**DeepSeek V4.1 Flash + high**（原生豆包 ACP 可在界面自由切换全部模型）
 - 不启动 Antigravity、不改 Orca 数据目录、不建软链接；所有写库操作先备份
-- 辅助脚本支持 `doctor`（含 `overrideTargets` / `pwsh` / 隔离配置提示）、`list-models`（容错豆包混合日志）、`backups`、`--dry-run` 和自定义 `--backup-dir`
+- 辅助脚本支持 `doctor`（含 `ORCA_USER_DATA_PATH` 自动识别、`dataDirMismatch` 多目录撞车检测、`customAcpAgents` / `portableSettings` / `overrideTargets` / `pwsh`）、`add-custom-acp` / `remove-custom-acp`、`list-models`、`backups`、`--dry-run` 和自定义 `--backup-dir`
 
 ## 目录
 
@@ -66,7 +66,7 @@ CI（`.github/workflows/ci.yml`）会在 Ubuntu / Windows（Node 22、24）和 m
 
 ## 安全说明
 
-- CodeBuddy、OpenCode 走 Orca 官方原生槽位。
-- 豆包没有官方 Orca 槽位，本 skill 使用 `agentCmdOverrides.opencode2` + 包装脚本兼容；修改前自动备份到 `~/.orca-quickstart/backups/`（可用 `--backup-dir` 或 `ORCA_QUICKSTART_BACKUP_DIR` 改到其它盘，默认保留最近 30 份），可用 `unbridge` 或 `rollback` 恢复。
+- CodeBuddy、OpenCode 走 Orca 官方原生槽位；**豆包在 Orca 1.4.330+ 走官方原生「自定义 ACP 智能体（`customAcpAgents`）」**，免借壳且可展示豆包账号下全部模型。
+- 旧版 Orca（无自定义 ACP 入口）仍兼容使用 `agentCmdOverrides.opencode2` + 包装脚本；所有修改前自动备份到 `~/.orca-quickstart/backups/`（可用 `--backup-dir` 或 `ORCA_QUICKSTART_BACKUP_DIR` 改到其它盘，默认保留最近 30 份），可用 `remove-custom-acp`、`unbridge` 或 `rollback` 恢复。
 - 所有写库/写配置命令都支持 `--dry-run` 预览；`unbridge` 会按桥接清单恢复该槽位桥接前的配置，`rollback` 会先校验备份的 `content_hash`。
 - 不主动使用 Antigravity，不切换付费模型，不删除用户配置，不移动 Orca 数据目录，不擅自修改默认智能体。
